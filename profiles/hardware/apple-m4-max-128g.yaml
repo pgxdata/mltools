@@ -1,0 +1,45 @@
+apiVersion: mltools/v1
+kind: HardwareProfile
+
+metadata:
+  id: apple-m4-max-128g
+  name: "Apple M4 Max (128GB)"
+  tier: unified-128g
+  tags: [apple, apple-silicon, unified-memory]
+
+detect:
+  priority: 90
+  gpu:
+    vendor: apple
+    name_regex: "M4 Max"
+    min_count: 1
+  memory:
+    unified: true
+    min_total_gb: 110
+
+hardware:
+  architecture: apple-silicon
+  gpu_count: 1
+  memory:
+    type: unified
+    total_gb: 128
+    usable_ratio: 0.75
+    bandwidth_gbps: 546
+  backends: [metal, cpu]
+  precisions: [bf16, fp16, int8, int4]
+  features:
+    flash_attention: true
+
+runtime_preference:
+  gguf: [llama.cpp, ollama]
+  safetensors: [mlx-lm, llama.cpp]
+  mlx: [mlx-lm]
+
+defaults:
+  llama.cpp:
+    gpu_layers: -1
+    flash_attn: true
+    kv_cache_type: q8_0
+  mlx-lm:
+    kv_bits: 8
+    prompt_cache: true

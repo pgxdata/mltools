@@ -1,0 +1,58 @@
+apiVersion: mltools/v1
+kind: HardwareProfile
+
+metadata:
+  id: h100-80g
+  name: "NVIDIA H100 80GB"
+  tier: vram-80g
+  tags: [nvidia, hopper, datacenter]
+
+detect:
+  priority: 95
+  gpu:
+    vendor: nvidia
+    name_regex: "H100.*80"
+    min_count: 1
+
+hardware:
+  architecture: hopper
+  compute_capability: "9.0"
+  gpu_count: 1
+  memory:
+    type: discrete
+    total_gb: 80
+    usable_ratio: 0.90
+    bandwidth_gbps: 3350
+  backends: [cuda, tensorrt, cpu]
+  precisions: [fp8, bf16, fp16, int8, int4]
+  features:
+    flash_attention: true
+    fp8_kv_cache: true
+    cuda_graph: true
+
+runtime_preference:
+  gguf: [llama.cpp, ollama]
+  safetensors: [vllm, sglang, trtllm]
+
+defaults:
+  llama.cpp:
+    gpu_layers: -1
+    flash_attn: true
+    kv_cache_type: f16
+  vllm:
+    dtype: bfloat16
+    gpu_memory_utilization: 0.90
+    enable_prefix_caching: true
+  sglang:
+    dtype: bfloat16
+    mem_fraction_static: 0.90
+    attention_backend: fa3
+  trtllm:
+    backend: pytorch
+    quantization: fp8
+    kv_cache_free_gpu_memory_fraction: 0.90
+
+concurrency:
+  max_loaded_models: 4
+  idle_unload_ttl: "30m"
+  eviction_policy: lru

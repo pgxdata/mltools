@@ -1,0 +1,47 @@
+apiVersion: mltools/v1
+kind: HardwareProfile
+
+metadata:
+  id: rtx-4090
+  name: "NVIDIA GeForce RTX 4090"
+  tier: vram-24g
+  tags: [nvidia, ada, consumer]
+
+detect:
+  priority: 85
+  gpu:
+    vendor: nvidia
+    name_regex: "RTX 4090"
+    min_count: 1
+
+hardware:
+  architecture: ada
+  compute_capability: "8.9"
+  gpu_count: 1
+  memory:
+    type: discrete
+    total_gb: 24
+    usable_ratio: 0.88
+    bandwidth_gbps: 1008
+  backends: [cuda, tensorrt, cpu]
+  precisions: [fp8, bf16, fp16, int8, int4]
+  features:
+    flash_attention: true
+    fp8_kv_cache: true
+    cuda_graph: true
+
+runtime_preference:
+  gguf: [llama.cpp, ollama]
+  safetensors: [vllm, sglang, trtllm]
+
+defaults:
+  llama.cpp:
+    gpu_layers: -1
+    flash_attn: true
+    kv_cache_type: q8_0
+  vllm:
+    dtype: bfloat16
+    gpu_memory_utilization: 0.88
+  sglang:
+    dtype: bfloat16
+    mem_fraction_static: 0.88

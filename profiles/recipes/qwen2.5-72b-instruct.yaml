@@ -1,0 +1,50 @@
+apiVersion: mltools/v1
+kind: ModelRecipe
+
+metadata:
+  id: qwen2.5-72b-instruct
+  description: "Qwen2.5 72B Instruct optimal serving recipes"
+
+match:
+  architecture: qwen2
+  model_family: qwen2.5
+  params_b_range: [70, 75]
+  format: [gguf, safetensors]
+
+model_defaults:
+  chat_template: auto
+  tool_call_parser: hermes
+  recommended_ctx: 32768
+  sampling:
+    temperature: 0.7
+    top_p: 0.8
+
+overrides:
+  by_profile:
+    dgx-spark:
+      gguf:
+        runtime: llama.cpp
+        params:
+          gpu_layers: -1
+          context_size: 32768
+          kv_cache_type: q8_0
+      safetensors:
+        runtime: vllm
+        params:
+          quantization: fp8
+          context_size: 32768
+    h100-80g:
+      safetensors:
+        runtime: vllm
+        params:
+          quantization: fp8
+          tensor_parallel_size: auto
+          context_size: 32768
+  by_tier:
+    vram-24g:
+      gguf:
+        runtime: llama.cpp
+        params:
+          gpu_layers: auto
+          context_size: 8192
+          kv_cache_type: q4_0

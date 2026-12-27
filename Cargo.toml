@@ -1,0 +1,28 @@
+[package]
+name = "mltools"
+version = "0.1.0"
+edition = "2024"
+description = "Single-binary Rust CLI for effortlessly downloading, managing, and running AI models with zero-config hardware-optimal execution."
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+comfy-table = "7"
+dirs = "6"
+futures-util = "0.3"
+indicatif = "0.17"
+owo-colors = "4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+which = "7"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,327 @@
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use futures_util::StreamExt;
+use indicatif::{ProgressBar, ProgressStyle};
+use reqwest::Client;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
+
+use crate::config::model::{ModelFormat, ModelMetadata, ModelSource};
+use crate::metadata::extract_metadata;
+use crate::registry::ModelRegistry;
+
+/// Parsed user source input for `mltools pull <source>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedSource {
+    HuggingFace {
+        repo_id: String,
+        file: Option<String>,
+    },
+    Url(String),
+    Local(PathBuf),
+}
+
+pub fn parse_source(input: &str) -> ParsedSource {
+    if let Some(rest) = input.strip_prefix("hf://") {
+        let parts: Vec<&str> = rest.splitn(3, '/').collect();
+        if parts.len() >= 3 && !parts[2].is_empty() {
+            return ParsedSource::HuggingFace {
+                repo_id: format!("{}/{}", parts[0], parts[1]),
+                file: Some(parts[2].to_string()),
+            };
+        }
+        return ParsedSource::HuggingFace {
+            repo_id: rest.trim_end_matches('/').to_string(),
+            file: None,
+        };
+    }
+    if input.starts_with("http://") || input.starts_with("https://") {
+        return ParsedSource::Url(input.to_string());
+    }
+    ParsedSource::Local(PathBuf::from(input))
+}
+
+pub fn derive_alias(source: &ParsedSource, custom_name: Option<&str>) -> String {
+    if let Some(n) = custom_name {
+        return n.to_string();
+    }
+    match source {
+        ParsedSource::HuggingFace { repo_id, file } => {
+            let raw = file
+                .as_deref()
+                .and_then(|f| Path::new(f).file_stem().and_then(|s| s.to_str()))
+                .unwrap_or_else(|| repo_id.rsplit('/').next().unwrap_or(repo_id));
+            sanitize_alias(raw)
+        }
+        ParsedSource::Url(url) => {
+            let last = url
+                .split('?')
+                .next()
+                .unwrap_or(url)
+                .rsplit('/')
+                .next()
+                .unwrap_or("model");
+            let stem = Path::new(last)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(last);
+            sanitize_alias(stem)
+        }
+        ParsedSource::Local(path) => {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("local-model");
+            sanitize_alias(stem)
+        }
+    }
+}
+
+fn sanitize_alias(raw: &str) -> String {
+    raw.to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Pull or register a model from HF, HTTP/HTTPS URL, or local path.
+pub async fn pull_model(
+    source_str: &str,
+    custom_name: Option<&str>,
+    symlink: bool,
+    show_progress: bool,
+) -> Result<ModelMetadata> {
+    let parsed = parse_source(source_str);
+    let alias = derive_alias(&parsed, custom_name);
+    let models_dir = ModelRegistry::models_dir();
+    std::fs::create_dir_all(&models_dir)?;
+
+    let (local_path, model_source, sha256) = match &parsed {
+        ParsedSource::Local(orig) => {
+            if !orig.exists() {
+                bail!("Local path does not exist: {}", orig.display());
+            }
+            let abs_orig = std::fs::canonicalize(orig)?;
+            let file_name = abs_orig
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| alias.clone());
+            let dest = models_dir.join(&alias).join(&file_name);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+
+            if symlink {
+                #[cfg(unix)]
+                {
+                    if dest.exists() || dest.is_symlink() {
+                        let _ = std::fs::remove_file(&dest);
+                    }
+                    std::os::unix::fs::symlink(&abs_orig, &dest)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    copy_path(&abs_orig, &dest)?;
+                }
+            } else {
+                copy_path(&abs_orig, &dest)?;
+            }
+
+            (
+                dest,
+                ModelSource::Local {
+                    original_path: abs_orig,
+                    symlink,
+                },
+                None,
+            )
+        }
+        ParsedSource::Url(url) => {
+            let file_name = url
+                .split('?')
+                .next()
+                .unwrap_or(url)
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("model.bin");
+            let dest = models_dir.join(&alias).join(file_name);
+            let hash = download_file(url, &dest, None, show_progress).await?;
+            (dest, ModelSource::Url { url: url.clone() }, Some(hash))
+        }
+        ParsedSource::HuggingFace { repo_id, file } => {
+            let hf_token = std::env::var("HF_TOKEN").ok();
+            match file {
+                Some(file_name) => {
+                    let url = format!("https://huggingface.co/{repo_id}/resolve/main/{file_name}");
+                    let dest = models_dir.join(&alias).join(file_name);
+                    let hash =
+                        download_file(&url, &dest, hf_token.as_deref(), show_progress).await?;
+                    (
+                        dest,
+                        ModelSource::HuggingFace {
+                            repo_id: repo_id.clone(),
+                            file: Some(file_name.clone()),
+                            revision: Some("main".to_string()),
+                        },
+                        Some(hash),
+                    )
+                }
+                None => {
+                    bail!(
+                        "Full Hugging Face repository pull (`hf://{repo_id}`) requires specifying a file for GGUF (e.g. `hf://{repo_id}/model.gguf`) or will be supported via HF tree API in the next milestone."
+                    );
+                }
+            }
+        }
+    };
+
+    let extracted = extract_metadata(&local_path, source_str)?;
+    let format = extracted.format.unwrap_or(ModelFormat::Gguf);
+
+    let meta = ModelMetadata {
+        name: alias,
+        format,
+        source: model_source,
+        local_path,
+        size_bytes: extracted.size_bytes,
+        architecture: extracted.architecture,
+        model_family: extracted.model_family,
+        params_b: extracted.params_b,
+        num_layers: extracted.num_layers,
+        max_context_size: extracted.max_context_size,
+        quantization: extracted.quantization,
+        sha256,
+        registered_at: Utc::now(),
+        last_used_at: None,
+    };
+
+    let mut reg = ModelRegistry::load()?;
+    reg.upsert(meta.clone());
+    reg.save()?;
+
+    Ok(meta)
+}
+
+async fn download_file(
+    url: &str,
+    dest: &Path,
+    bearer_token: Option<&str>,
+    show_progress: bool,
+) -> Result<String> {
+    let tmp_dir = ModelRegistry::tmp_dir();
+    std::fs::create_dir_all(&tmp_dir)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let part_name = format!(
+        "{}.part",
+        dest.file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "download".into())
+    );
+    let part_path = tmp_dir.join(part_name);
+
+    let client = Client::builder().user_agent("mltools/0.1").build()?;
+    let mut req = client.get(url);
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("Failed to request {url}"))?;
+    if !resp.status().is_success() {
+        bail!("HTTP {} while downloading {}", resp.status(), url);
+    }
+
+    let total_size = resp.content_length().unwrap_or(0);
+    let pb = if show_progress {
+        let bar = if total_size > 0 {
+            ProgressBar::new(total_size)
+        } else {
+            ProgressBar::new_spinner()
+        };
+        bar.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.cyan} [{bar:32.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+            )
+            .unwrap()
+            .progress_chars("█▓░"),
+        );
+        bar
+    } else {
+        ProgressBar::hidden()
+    };
+
+    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut hasher = Sha256::new();
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk) = stream.next().await {
+        let data = chunk?;
+        file.write_all(&data).await?;
+        hasher.update(&data);
+        pb.inc(data.len() as u64);
+    }
+    file.flush().await?;
+    pb.finish_and_clear();
+
+    std::fs::rename(&part_path, dest)?;
+    let hash_hex = format!("{:x}", hasher.finalize());
+    Ok(hash_hex)
+}
+
+fn copy_path(src: &Path, dst: &Path) -> Result<()> {
+    if src.is_file() {
+        std::fs::copy(src, dst)?;
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        copy_path(&entry.path(), &target)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_source_variants() {
+        assert_eq!(
+            parse_source("hf://Qwen/Qwen2.5-7B-Instruct-GGUF/qwen.gguf"),
+            ParsedSource::HuggingFace {
+                repo_id: "Qwen/Qwen2.5-7B-Instruct-GGUF".into(),
+                file: Some("qwen.gguf".into()),
+            }
+        );
+        assert_eq!(
+            parse_source("hf://meta-llama/Llama-3.1-8B-Instruct"),
+            ParsedSource::HuggingFace {
+                repo_id: "meta-llama/Llama-3.1-8B-Instruct".into(),
+                file: None,
+            }
+        );
+        assert_eq!(
+            parse_source("https://example.com/model.gguf"),
+            ParsedSource::Url("https://example.com/model.gguf".into())
+        );
+        assert_eq!(
+            parse_source("/tmp/local.gguf"),
+            ParsedSource::Local(PathBuf::from("/tmp/local.gguf"))
+        );
+    }
+}

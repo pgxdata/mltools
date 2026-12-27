@@ -1,0 +1,33 @@
+apiVersion: mltools/v1
+kind: HardwareProfile
+
+metadata:
+  id: generic-cpu
+  name: "Generic CPU"
+  tier: cpu-only
+  tags: [cpu, fallback]
+
+detect:
+  priority: 1
+
+hardware:
+  architecture: cpu
+  gpu_count: 0
+  memory:
+    type: cpu-only
+    total_gb: 16
+    usable_ratio: 0.70
+  backends: [cpu]
+  precisions: [fp16, int8, int4]
+
+runtime_preference:
+  gguf: [llama.cpp, ollama]
+  safetensors: [llama.cpp]
+
+defaults:
+  llama.cpp:
+    gpu_layers: 0
+    flash_attn: false
+    kv_cache_type: q8_0
+  ollama:
+    gpu_layers: 0
