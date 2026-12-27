@@ -4,6 +4,8 @@ pub mod env;
 pub mod error;
 pub mod metadata;
 pub mod planner;
+pub mod process;
+pub mod proxy;
 pub mod registry;
 pub mod runtime;
 pub mod source;

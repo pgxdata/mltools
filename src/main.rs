@@ -1,11 +1,14 @@
 use anyhow::{Result, bail};
 use clap::Parser;
+use serde_json::Value;
 
 use mltools::cli::{Cli, Commands, EnvAction, ProfileAction, RecipeAction};
 use mltools::config::profile::ParamMap;
 use mltools::config::{load_profiles, load_recipes};
 use mltools::env::CachedEnvironment;
 use mltools::planner::resolve_plan;
+use mltools::process::{InstanceStore, allocate_internal_port, spawn_instance, stop_instance};
+use mltools::proxy::run_proxy_server;
 use mltools::registry::ModelRegistry;
 use mltools::runtime::build_launch_command;
 use mltools::source::pull_model;
@@ -319,20 +322,175 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        other => {
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "not_implemented_yet",
-                        "command": format!("{other:?}")
-                    })
-                );
+        Commands::Run {
+            model,
+            prompt: _,
+            detach: _,
+            name,
+            replicas,
+            profile,
+            context_size,
+        } => {
+            let reg = ModelRegistry::load()?;
+            let meta = if let Some(m) = reg.get(&model) {
+                m.clone()
             } else {
-                println!(
-                    "Command `{other:?}` is scheduled for the next milestone (runtime process manager & single-port proxy)."
+                pull_model(&model, name.as_deref(), false, color).await?
+            };
+
+            let profiles = load_profiles()?;
+            let recipes = load_recipes()?;
+            let env = CachedEnvironment::load_or_detect(&profiles)?;
+
+            let target_profile_id = profile.as_deref().unwrap_or(&env.active_profile_id);
+            let Some(hw_profile) = profiles.get(target_profile_id) else {
+                bail!("Profile '{target_profile_id}' not found.");
+            };
+
+            let matched_recipe = recipes.values().find(|r| {
+                r.match_rule
+                    .architecture
+                    .as_deref()
+                    .is_some_and(|a| meta.architecture.as_deref() == Some(a))
+            });
+
+            let mut cli_overrides = ParamMap::new();
+            if let Some(ctx) = context_size {
+                cli_overrides.insert("context_size".to_string(), Value::from(ctx));
+            }
+
+            let plan = resolve_plan(&meta, hw_profile, matched_recipe, None, &cli_overrides);
+            let mut store = InstanceStore::load()?;
+            store.refresh_live();
+
+            let count = replicas.max(1);
+            let mut launched = Vec::new();
+            for i in 0..count {
+                let used_ports: Vec<u16> = store
+                    .instances
+                    .values()
+                    .map(|inst| inst.internal_port)
+                    .collect();
+                let port = allocate_internal_port(&used_ports)?;
+                let inst_name = match (&name, count) {
+                    (Some(n), 1) => n.clone(),
+                    (Some(n), _) => format!("{n}-{}", i + 1),
+                    (None, 1) => meta.name.clone(),
+                    (None, _) => format!("{}-{}", meta.name, i + 1),
+                };
+
+                let cmd = build_launch_command(&plan, &meta.local_path, port);
+                let inst = spawn_instance(
+                    inst_name.clone(),
+                    meta.name.clone(),
+                    plan.runtime,
+                    plan.profile_id.clone(),
+                    &cmd,
+                    port,
+                )?;
+                store.instances.insert(inst_name, inst.clone());
+                launched.push(inst);
+            }
+            store.save()?;
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&launched)?);
+            } else if !cli.quiet {
+                for inst in &launched {
+                    ui::print_success(
+                        &format!(
+                            "Started '{}' (runtime: {}, pid: {}, internal port: {})",
+                            inst.instance_name, inst.runtime, inst.pid, inst.internal_port
+                        ),
+                        color,
+                    );
+                }
+            }
+        }
+        Commands::Ps => {
+            let mut store = InstanceStore::load()?;
+            let live = store.refresh_live();
+            store.save()?;
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&live)?);
+            } else if live.is_empty() {
+                println!("No running model instances. Start one with `mltools run -d <model>`.");
+            } else {
+                let mut tbl = ui::new_table(
+                    &["Instance", "Model", "Runtime", "Profile", "PID", "Port"],
+                    color,
+                );
+                for inst in live {
+                    tbl.add_row(vec![
+                        inst.instance_name,
+                        inst.model_name,
+                        inst.runtime.to_string(),
+                        inst.profile_id,
+                        inst.pid.to_string(),
+                        inst.internal_port.to_string(),
+                    ]);
+                }
+                println!("{tbl}");
+            }
+        }
+        Commands::Logs { name, lines } => {
+            let store = InstanceStore::load()?;
+            let Some(inst) = store.instances.get(&name) else {
+                bail!("Instance '{name}' not found. Run `mltools ps` to list active instances.");
+            };
+            if !inst.log_path.exists() {
+                println!("(no logs yet at {})", inst.log_path.display());
+            } else {
+                let content = std::fs::read_to_string(&inst.log_path)?;
+                let all_lines: Vec<&str> = content.lines().collect();
+                let start = all_lines.len().saturating_sub(lines);
+                for line in &all_lines[start..] {
+                    println!("{line}");
+                }
+            }
+        }
+        Commands::Stop { name, all } => {
+            let mut store = InstanceStore::load()?;
+            let targets: Vec<String> = if all {
+                store.instances.keys().cloned().collect()
+            } else if let Some(n) = name {
+                vec![n]
+            } else {
+                bail!("Specify an instance name or pass `--all`.");
+            };
+
+            let mut stopped = Vec::new();
+            for t in targets {
+                if let Some(inst) = store.instances.remove(&t) {
+                    stop_instance(&inst)?;
+                    stopped.push(inst.instance_name);
+                }
+            }
+            store.save()?;
+
+            if cli.json {
+                println!("{}", serde_json::json!({ "stopped": stopped }));
+            } else if !cli.quiet {
+                if stopped.is_empty() {
+                    println!("No matching running instances found.");
+                } else {
+                    for s in stopped {
+                        ui::print_success(&format!("Stopped '{s}'"), color);
+                    }
+                }
+            }
+        }
+        Commands::Serve { port } => {
+            if !cli.json && !cli.quiet {
+                ui::print_success(
+                    &format!(
+                        "Single-port reverse proxy listening on http://0.0.0.0:{port} (routing by `model` field)"
+                    ),
+                    color,
                 );
             }
+            run_proxy_server(port).await?;
         }
     }
 

@@ -81,6 +81,15 @@ pub enum Commands {
     /// List currently running model instances
     Ps,
 
+    /// View logs of a running model instance
+    Logs {
+        /// Instance name
+        name: String,
+        /// Number of trailing lines to show
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
+
     /// Show detailed model metadata and resolved execution plan
     #[command(alias = "inspect")]
     Show {
