@@ -6,7 +6,7 @@ use mltools::cli::{Cli, Commands, EnvAction, ProfileAction, RecipeAction};
 use mltools::config::profile::ParamMap;
 use mltools::config::{load_profiles, load_recipes};
 use mltools::env::CachedEnvironment;
-use mltools::planner::resolve_plan;
+use mltools::planner::{find_matching_recipe, resolve_plan};
 use mltools::process::{InstanceStore, allocate_internal_port, spawn_instance, stop_instance};
 use mltools::proxy::run_proxy_server;
 use mltools::registry::ModelRegistry;
@@ -345,12 +345,7 @@ async fn main() -> Result<()> {
                 bail!("Profile '{target_profile_id}' not found.");
             };
 
-            let matched_recipe = recipes.values().find(|r| {
-                r.match_rule
-                    .architecture
-                    .as_deref()
-                    .is_some_and(|a| meta.architecture.as_deref() == Some(a))
-            });
+            let matched_recipe = find_matching_recipe(meta, &recipes);
 
             let plan = resolve_plan(meta, hw_profile, matched_recipe, None, &ParamMap::new());
             let launch = build_launch_command(&plan, &meta.local_path, 18080);
@@ -457,12 +452,7 @@ async fn main() -> Result<()> {
                 bail!("Profile '{target_profile_id}' not found.");
             };
 
-            let matched_recipe = recipes.values().find(|r| {
-                r.match_rule
-                    .architecture
-                    .as_deref()
-                    .is_some_and(|a| meta.architecture.as_deref() == Some(a))
-            });
+            let matched_recipe = find_matching_recipe(&meta, &recipes);
 
             let mut cli_overrides = ParamMap::new();
             if let Some(ctx) = context_size {

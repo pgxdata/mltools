@@ -1,3 +1,4 @@
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -5,6 +6,54 @@ use std::collections::BTreeMap;
 use crate::config::model::ModelMetadata;
 use crate::config::profile::{HardwareProfile, ParamMap, RuntimeKind};
 use crate::config::recipe::ModelRecipe;
+
+/// Find the best matching `ModelRecipe` for a given `ModelMetadata`.
+pub fn find_matching_recipe<'a>(
+    model: &ModelMetadata,
+    recipes: &'a BTreeMap<String, ModelRecipe>,
+) -> Option<&'a ModelRecipe> {
+    recipes.values().find(|r| recipe_matches(model, r))
+}
+
+fn recipe_matches(model: &ModelMetadata, recipe: &ModelRecipe) -> bool {
+    let m = &recipe.match_rule;
+
+    if !m.format.is_empty() && !m.format.contains(&model.format) {
+        return false;
+    }
+    if let Some(pat) = &m.model_id_regex {
+        let Ok(re) = Regex::new(pat) else {
+            return false;
+        };
+        let source_str = model.source.to_string();
+        if !re.is_match(&model.name) && !re.is_match(&source_str) {
+            return false;
+        }
+    }
+    if let Some(arch) = &m.architecture
+        && model.architecture.as_deref() != Some(arch.as_str())
+    {
+        return false;
+    }
+    if let Some(fam) = &m.model_family
+        && !model
+            .model_family
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(fam))
+    {
+        return false;
+    }
+    if let Some([min_b, max_b]) = m.params_b_range {
+        let Some(p) = model.params_b else {
+            return false;
+        };
+        if p < min_b || p > max_b {
+            return false;
+        }
+    }
+
+    true
+}
 
 /// Tracks where each resolved parameter value originated (`--explain`).
 #[derive(Debug, Clone, Serialize, Deserialize)]

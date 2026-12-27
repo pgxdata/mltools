@@ -1,0 +1,40 @@
+apiVersion: mltools/v1
+kind: ModelRecipe
+
+metadata:
+  id: llama3.1-8b-instruct
+  description: "Llama 3.1 8B Instruct optimal serving recipes"
+
+match:
+  architecture: llama
+  model_id_regex: "(?i)llama[-_.]?3\\.1[-_.]?8b"
+  params_b_range: [7, 9]
+  format: [gguf, safetensors]
+
+model_defaults:
+  chat_template: auto
+  tool_call_parser: llama3_json
+  recommended_ctx: 32768
+  sampling:
+    temperature: 0.6
+    top_p: 0.9
+
+overrides:
+  by_tier:
+    vram-24g:
+      safetensors:
+        runtime: vllm
+        params:
+          context_size: 32768
+          enable_prefix_caching: true
+      gguf:
+        runtime: llama.cpp
+        params:
+          gpu_layers: -1
+          context_size: 32768
+    unified-128g:
+      safetensors:
+        runtime: vllm
+        params:
+          context_size: 65536
+          enable_prefix_caching: true

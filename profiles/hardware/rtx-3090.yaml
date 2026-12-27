@@ -1,0 +1,44 @@
+apiVersion: mltools/v1
+kind: HardwareProfile
+
+metadata:
+  id: rtx-3090
+  name: "NVIDIA GeForce RTX 3090"
+  tier: vram-24g
+  tags: [nvidia, ampere, consumer]
+
+detect:
+  priority: 80
+  gpu:
+    vendor: nvidia
+    name_regex: "RTX 3090"
+    min_count: 1
+
+hardware:
+  architecture: ampere
+  compute_capability: "8.6"
+  gpu_count: 1
+  memory:
+    type: discrete
+    total_gb: 24
+    usable_ratio: 0.85
+    bandwidth_gbps: 936
+  backends: [cuda, cpu]
+  precisions: [bf16, fp16, int8, int4]
+  features:
+    flash_attention: true
+    fp8_kv_cache: false
+    cuda_graph: true
+
+runtime_preference:
+  gguf: [llama.cpp, ollama]
+  safetensors: [vllm, sglang]
+
+defaults:
+  llama.cpp:
+    gpu_layers: -1
+    flash_attn: true
+    kv_cache_type: q8_0
+  vllm:
+    dtype: float16
+    gpu_memory_utilization: 0.85

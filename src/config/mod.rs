@@ -19,12 +19,24 @@ const BUILTIN_PROFILES: &[(&str, &str)] = &[
         include_str!("../../profiles/hardware/h100-80g.yaml"),
     ),
     (
+        "a100-80g",
+        include_str!("../../profiles/hardware/a100-80g.yaml"),
+    ),
+    (
+        "l40s-48g",
+        include_str!("../../profiles/hardware/l40s-48g.yaml"),
+    ),
+    (
         "rtx-5090",
         include_str!("../../profiles/hardware/rtx-5090.yaml"),
     ),
     (
         "rtx-4090",
         include_str!("../../profiles/hardware/rtx-4090.yaml"),
+    ),
+    (
+        "rtx-3090",
+        include_str!("../../profiles/hardware/rtx-3090.yaml"),
     ),
     (
         "apple-m4-max-128g",
@@ -36,10 +48,16 @@ const BUILTIN_PROFILES: &[(&str, &str)] = &[
     ),
 ];
 
-const BUILTIN_RECIPES: &[(&str, &str)] = &[(
-    "qwen2.5-72b-instruct",
-    include_str!("../../profiles/recipes/qwen2.5-72b-instruct.yaml"),
-)];
+const BUILTIN_RECIPES: &[(&str, &str)] = &[
+    (
+        "qwen2.5-72b-instruct",
+        include_str!("../../profiles/recipes/qwen2.5-72b-instruct.yaml"),
+    ),
+    (
+        "llama3.1-8b-instruct",
+        include_str!("../../profiles/recipes/llama3.1-8b-instruct.yaml"),
+    ),
+];
 
 /// Resolve the user's `~/.mltools` base directory.
 pub fn mltools_home() -> PathBuf {
