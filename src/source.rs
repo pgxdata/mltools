@@ -175,9 +175,18 @@ pub async fn pull_model(
                     )
                 }
                 None => {
-                    bail!(
-                        "Full Hugging Face repository pull (`hf://{repo_id}`) requires specifying a file for GGUF (e.g. `hf://{repo_id}/model.gguf`) or will be supported via HF tree API in the next milestone."
-                    );
+                    let repo_dir = models_dir.join(&alias);
+                    download_hf_repo(repo_id, &repo_dir, hf_token.as_deref(), show_progress)
+                        .await?;
+                    (
+                        repo_dir,
+                        ModelSource::HuggingFace {
+                            repo_id: repo_id.clone(),
+                            file: None,
+                            revision: Some("main".to_string()),
+                        },
+                        None,
+                    )
                 }
             }
         }
@@ -279,6 +288,68 @@ async fn download_file(
     std::fs::rename(&part_path, dest)?;
     let hash_hex = format!("{:x}", hasher.finalize());
     Ok(hash_hex)
+}
+
+#[derive(serde::Deserialize)]
+struct HfTreeEntry {
+    #[serde(rename = "type")]
+    entry_type: String,
+    path: String,
+}
+
+fn should_download_hf_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".safetensors")
+        || lower.ends_with(".json")
+        || lower.ends_with(".model")
+        || lower.ends_with(".tiktoken")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".gguf")
+}
+
+async fn download_hf_repo(
+    repo_id: &str,
+    dest_dir: &Path,
+    bearer_token: Option<&str>,
+    show_progress: bool,
+) -> Result<()> {
+    let tree_url = format!("https://huggingface.co/api/models/{repo_id}/tree/main");
+    let client = Client::builder().user_agent("mltools/0.1").build()?;
+    let mut req = client.get(&tree_url);
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("Failed to list Hugging Face repo {repo_id}"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "HTTP {} while listing Hugging Face repo {repo_id}",
+            resp.status()
+        );
+    }
+
+    let entries: Vec<HfTreeEntry> = resp.json().await?;
+    let files: Vec<String> = entries
+        .into_iter()
+        .filter(|e| e.entry_type == "file" && should_download_hf_file(&e.path))
+        .map(|e| e.path)
+        .collect();
+
+    if files.is_empty() {
+        bail!("No downloadable model files found in hf://{repo_id}");
+    }
+
+    std::fs::create_dir_all(dest_dir)?;
+    for file_path in files {
+        let url = format!("https://huggingface.co/{repo_id}/resolve/main/{file_path}");
+        let target = dest_dir.join(&file_path);
+        download_file(&url, &target, bearer_token, show_progress).await?;
+    }
+
+    Ok(())
 }
 
 fn copy_path(src: &Path, dst: &Path) -> Result<()> {

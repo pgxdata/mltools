@@ -141,6 +141,11 @@ pub enum EnvAction {
 pub enum ProfileAction {
     /// List all available hardware profiles (built-in + custom)
     Ls,
+    /// Generate a draft HardwareProfile YAML from the current host hardware
+    Init {
+        /// New profile ID (e.g., my-rtx-4090)
+        id: String,
+    },
     /// Validate all hardware profiles and model recipes
     Validate,
 }
@@ -149,4 +154,9 @@ pub enum ProfileAction {
 pub enum RecipeAction {
     /// List all available model recipes (built-in + custom)
     Ls,
+    /// Generate a draft ModelRecipe YAML from a registered local model
+    Init {
+        /// Registered model alias
+        model: String,
+    },
 }
