@@ -503,10 +503,7 @@ async fn main() -> Result<()> {
             }
             store.save()?;
 
-            if let Some(user_prompt) = prompt
-                && !detach
-                && let Some(first) = launched.first()
-            {
+            if !detach && let Some(first) = launched.first() {
                 let sp = ui::new_spinner(
                     format!(
                         "Waiting for '{}' ({}) to become ready...",
@@ -528,6 +525,9 @@ async fn main() -> Result<()> {
                 }
                 sp.finish_and_clear();
                 if !ready {
+                    let _ = stop_instance(first);
+                    store.instances.remove(&first.instance_name);
+                    let _ = store.save();
                     bail!(
                         "Runtime '{}' did not become ready in time. Check `mltools logs {}`.",
                         first.instance_name,
@@ -535,33 +535,31 @@ async fn main() -> Result<()> {
                     );
                 }
 
-                let chat_url = format!(
-                    "http://127.0.0.1:{}/v1/chat/completions",
-                    first.internal_port
-                );
-                let payload = serde_json::json!({
-                    "model": first.model_name,
-                    "messages": [{"role": "user", "content": user_prompt}],
-                });
-                let resp: Value = client
-                    .post(&chat_url)
-                    .json(&payload)
-                    .send()
-                    .await?
-                    .json()
+                if let Some(user_prompt) = prompt {
+                    let messages = vec![serde_json::json!({
+                        "role": "user",
+                        "content": user_prompt
+                    })];
+                    mltools::chat::stream_chat_turn(
+                        &client,
+                        first.internal_port,
+                        &first.model_name,
+                        &messages,
+                        color,
+                        cli.json,
+                    )
                     .await?;
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                } else if let Some(text) = resp
-                    .pointer("/choices/0/message/content")
-                    .and_then(|v| v.as_str())
-                {
-                    println!("{text}");
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    mltools::chat::run_interactive_chat(
+                        &client,
+                        first.internal_port,
+                        &first.model_name,
+                        color,
+                    )
+                    .await?;
                 }
 
-                // Clean up temporary one-shot instance
+                // Clean up temporary foreground instance
                 let _ = stop_instance(first);
                 store.instances.remove(&first.instance_name);
                 store.save()?;

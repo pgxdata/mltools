@@ -1,0 +1,151 @@
+use anyhow::{Result, bail};
+use futures_util::StreamExt;
+use owo_colors::OwoColorize;
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use std::time::Instant;
+
+/// Extract text delta from a single OpenAI-compatible SSE `data: {...}` line.
+pub fn parse_sse_delta(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let data = trimmed.strip_prefix("data:")?.trim();
+    if data == "[DONE]" || data.is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(data).ok()?;
+    v.pointer("/choices/0/delta/content")
+        .and_then(|c| c.as_str())
+        .map(|s| s.to_string())
+}
+
+/// Stream a chat completion turn to stdout and return the full assistant reply + token count estimate.
+pub async fn stream_chat_turn(
+    client: &Client,
+    port: u16,
+    model_name: &str,
+    messages: &[Value],
+    color: bool,
+    json_mode: bool,
+) -> Result<String> {
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let payload = json!({
+        "model": model_name,
+        "messages": messages,
+        "stream": !json_mode,
+    });
+
+    let start = Instant::now();
+    let resp = client.post(&url).json(&payload).send().await?;
+    if !resp.status().is_success() {
+        bail!("Runtime returned HTTP {} for chat request", resp.status());
+    }
+
+    if json_mode {
+        let body: Value = resp.json().await?;
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        let text = body
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Ok(text);
+    }
+
+    let mut full_reply = String::new();
+    let mut chunks_count: usize = 0;
+    let mut buffer = String::new();
+    let mut stream = resp.bytes_stream();
+    let mut stdout = io::stdout();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].to_string();
+            buffer.drain(..=pos);
+            if let Some(delta) = parse_sse_delta(&line) {
+                print!("{delta}");
+                let _ = stdout.flush();
+                full_reply.push_str(&delta);
+                chunks_count += 1;
+            }
+        }
+    }
+    println!();
+
+    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+    let tps = (chunks_count as f64) / elapsed;
+    if color {
+        println!(
+            "{}",
+            format!("[{chunks_count} tokens · {elapsed:.2}s · {tps:.1} tok/s]").dimmed()
+        );
+    }
+
+    Ok(full_reply)
+}
+
+/// Interactive REPL chat session (`mltools run <model>` without `-d` or prompt).
+pub async fn run_interactive_chat(
+    client: &Client,
+    port: u16,
+    model_name: &str,
+    color: bool,
+) -> Result<()> {
+    if color {
+        println!(
+            "{}",
+            format!("Interactive chat with '{model_name}' (type `/exit` or Ctrl+D to quit)")
+                .cyan()
+                .bold()
+        );
+    } else {
+        println!("Interactive chat with '{model_name}' (type `/exit` or Ctrl+D to quit)");
+    }
+
+    let mut messages: Vec<Value> = Vec::new();
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    loop {
+        if color {
+            print!("{} ", ">>>".green().bold());
+        } else {
+            print!(">>> ");
+        }
+        stdout.flush()?;
+
+        let mut line = String::new();
+        let n = stdin.lock().read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/exit" | "/quit" | "/bye") {
+            break;
+        }
+
+        messages.push(json!({"role": "user", "content": trimmed}));
+        let reply = stream_chat_turn(client, port, model_name, &messages, color, false).await?;
+        messages.push(json!({"role": "assistant", "content": reply}));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_sse_delta() {
+        let line = r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#;
+        assert_eq!(parse_sse_delta(line).as_deref(), Some("Hello"));
+        assert_eq!(parse_sse_delta("data: [DONE]"), None);
+        assert_eq!(parse_sse_delta(""), None);
+    }
+}

@@ -239,21 +239,36 @@ async fn download_file(
     );
     let part_path = tmp_dir.join(part_name);
 
+    let existing_len = if part_path.exists() {
+        std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+
     let client = Client::builder().user_agent("mltools/0.1").build()?;
     let mut req = client.get(url);
     if let Some(tok) = bearer_token {
         req = req.bearer_auth(tok);
+    }
+    if existing_len > 0 {
+        req = req.header("Range", format!("bytes={existing_len}-"));
     }
 
     let resp = req
         .send()
         .await
         .with_context(|| format!("Failed to request {url}"))?;
-    if !resp.status().is_success() {
+    let is_resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !resp.status().is_success() && !is_resumed {
         bail!("HTTP {} while downloading {}", resp.status(), url);
     }
 
-    let total_size = resp.content_length().unwrap_or(0);
+    let start_offset = if is_resumed { existing_len } else { 0 };
+    let total_size = resp
+        .content_length()
+        .map(|len| len + start_offset)
+        .unwrap_or(0);
+
     let pb = if show_progress {
         let bar = if total_size > 0 {
             ProgressBar::new(total_size)
@@ -267,27 +282,50 @@ async fn download_file(
             .unwrap()
             .progress_chars("█▓░"),
         );
+        if start_offset > 0 {
+            bar.set_position(start_offset);
+        }
         bar
     } else {
         ProgressBar::hidden()
     };
 
-    let mut file = tokio::fs::File::create(&part_path).await?;
-    let mut hasher = Sha256::new();
-    let mut stream = resp.bytes_stream();
+    let mut file = if is_resumed {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&part_path)
+            .await?
+    } else {
+        tokio::fs::File::create(&part_path).await?
+    };
 
+    let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let data = chunk?;
         file.write_all(&data).await?;
-        hasher.update(&data);
         pb.inc(data.len() as u64);
     }
     file.flush().await?;
     pb.finish_and_clear();
 
     std::fs::rename(&part_path, dest)?;
-    let hash_hex = format!("{:x}", hasher.finalize());
+    let hash_hex = compute_sha256(dest)?;
     Ok(hash_hex)
+}
+
+fn compute_sha256(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[derive(serde::Deserialize)]
