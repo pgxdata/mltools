@@ -477,10 +477,7 @@ async fn main() -> Result<()> {
             let (meta, origin_tag) = if let Some(m) = reg.get(&model) {
                 (m.clone(), "registry")
             } else {
-                let sp =
-                    ui::new_timeline_spinner("Model", format!("Resolving {model}..."), live_ui);
                 let pulled = pull_model(&model, name.as_deref(), false, live_ui).await?;
-                sp.finish_and_clear();
                 let tag = match &pulled.source {
                     mltools::config::model::ModelSource::HuggingFace {
                         revision: Some(r), ..

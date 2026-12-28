@@ -297,13 +297,20 @@ async fn download_file(
         } else {
             ProgressBar::new_spinner()
         };
+        bar.set_draw_target(indicatif::ProgressDrawTarget::stderr_with_hz(10));
+        let display_name = dest
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "model".into());
         bar.set_style(
             ProgressStyle::with_template(
-                "{spinner:.cyan} [{bar:32.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+                "│  {spinner:.cyan} Pulling   {msg} [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
             )
             .unwrap()
+            .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✓"])
             .progress_chars("█▓░"),
         );
+        bar.set_message(display_name);
         if start_offset > 0 {
             bar.set_position(start_offset);
         }
