@@ -465,13 +465,47 @@ async fn main() -> Result<()> {
             profile,
             context_size,
         } => {
-            let reg = ModelRegistry::load()?;
-            let meta = if let Some(m) = reg.get(&model) {
-                m.clone()
-            } else {
-                pull_model(&model, name.as_deref(), false, color).await?
-            };
+            let live_ui = ui::use_live_ui(cli.json, cli.quiet);
+            let show_timeline = !cli.json && !cli.quiet;
+            if show_timeline {
+                ui::print_run_banner(&model, live_ui);
+            }
 
+            // Step 1: Model resolution / pull
+            let t_model = std::time::Instant::now();
+            let reg = ModelRegistry::load()?;
+            let (meta, origin_tag) = if let Some(m) = reg.get(&model) {
+                (m.clone(), "registry")
+            } else {
+                let sp =
+                    ui::new_timeline_spinner("Model", format!("Resolving {model}..."), live_ui);
+                let pulled = pull_model(&model, name.as_deref(), false, live_ui).await?;
+                sp.finish_and_clear();
+                let tag = match &pulled.source {
+                    mltools::config::model::ModelSource::HuggingFace {
+                        revision: Some(r), ..
+                    } if r == "hf-cache" => "HF cache",
+                    _ => "pulled",
+                };
+                (pulled, tag)
+            };
+            if show_timeline {
+                ui::print_step_done(
+                    "Model",
+                    &format!(
+                        "{} ({} · {} · {})",
+                        meta.name,
+                        origin_tag,
+                        meta.format,
+                        format_bytes(meta.size_bytes)
+                    ),
+                    t_model.elapsed(),
+                    live_ui,
+                );
+            }
+
+            // Step 2: Execution Plan resolution
+            let t_plan = std::time::Instant::now();
             let profiles = load_profiles()?;
             let recipes = load_recipes()?;
             let env = CachedEnvironment::load_or_detect(&profiles)?;
@@ -497,6 +531,23 @@ async fn main() -> Result<()> {
                 &cli_overrides,
                 &installed,
             );
+            if show_timeline {
+                let ctx_str = plan
+                    .params
+                    .get("context_size")
+                    .map(|p| p.value.to_string())
+                    .unwrap_or_else(|| "auto".into());
+                ui::print_step_done(
+                    "Plan",
+                    &format!(
+                        "profile: {} · runtime: {} · ctx: {}",
+                        plan.profile_id, plan.runtime, ctx_str
+                    ),
+                    t_plan.elapsed(),
+                    live_ui,
+                );
+            }
+
             let mut store = InstanceStore::load()?;
             store.refresh_live();
 
@@ -530,36 +581,67 @@ async fn main() -> Result<()> {
             }
             store.save()?;
 
+            // Step 3 & 4: Wait for runtime health, then stream response or interactive chat
             if !detach && let Some(first) = launched.first() {
-                let sp = ui::new_spinner(
-                    format!(
-                        "Waiting for '{}' ({}) to become ready...",
-                        first.instance_name, first.runtime
-                    ),
-                    color,
+                let t_load = std::time::Instant::now();
+                let base_msg = format!(
+                    "Starting {} on :{} and loading weights...",
+                    first.runtime, first.internal_port
                 );
+                let sp = ui::new_timeline_spinner("Loading", base_msg.clone(), live_ui);
                 let client = reqwest::Client::new();
                 let health_url = format!("http://127.0.0.1:{}/v1/models", first.internal_port);
                 let mut ready = false;
-                for _ in 0..60 {
+                for _ in 0..120 {
                     if let Ok(r) = client.get(&health_url).send().await
                         && r.status().is_success()
                     {
                         ready = true;
                         break;
                     }
+                    if live_ui && let Some(last) = ui::tail_last_line(&first.log_path, 56) {
+                        sp.set_message(format!("{} | {}", first.runtime, last));
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
                 sp.finish_and_clear();
+
                 if !ready {
+                    if show_timeline {
+                        ui::print_step_fail(
+                            "Loading",
+                            &format!(
+                                "Runtime '{}' did not become ready in time",
+                                first.instance_name
+                            ),
+                            live_ui,
+                        );
+                        for line in ui::tail_lines(&first.log_path, 5) {
+                            eprintln!("│    {line}");
+                        }
+                        ui::print_timeline_end(live_ui);
+                    }
                     let _ = stop_instance(first);
                     store.instances.remove(&first.instance_name);
                     let _ = store.save();
                     bail!(
-                        "Runtime '{}' did not become ready in time. Check `mltools logs {}`.",
+                        "Runtime '{}' failed to start. Check `mltools logs {}`.",
                         first.instance_name,
                         first.instance_name
                     );
+                }
+
+                if show_timeline {
+                    ui::print_step_done(
+                        "Ready",
+                        &format!(
+                            "{} (pid {} · :{})",
+                            first.runtime, first.pid, first.internal_port
+                        ),
+                        t_load.elapsed(),
+                        live_ui,
+                    );
+                    ui::print_timeline_end(live_ui);
                 }
 
                 if let Some(user_prompt) = prompt {
@@ -572,7 +654,7 @@ async fn main() -> Result<()> {
                         first.internal_port,
                         &first.model_name,
                         &messages,
-                        color,
+                        live_ui,
                         cli.json,
                     )
                     .await?;
@@ -581,7 +663,7 @@ async fn main() -> Result<()> {
                         &client,
                         first.internal_port,
                         &first.model_name,
-                        color,
+                        live_ui,
                     )
                     .await?;
                 }
@@ -594,14 +676,17 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&launched)?);
             } else if !cli.quiet {
                 for inst in &launched {
-                    ui::print_success(
+                    ui::print_step_done(
+                        "Started",
                         &format!(
-                            "Started '{}' (runtime: {}, pid: {}, internal port: {})",
+                            "'{}' (runtime: {} · pid: {} · :{})",
                             inst.instance_name, inst.runtime, inst.pid, inst.internal_port
                         ),
-                        color,
+                        std::time::Duration::from_secs(0),
+                        live_ui,
                     );
                 }
+                ui::print_timeline_end(live_ui);
             }
         }
         Commands::Ps => {

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
+use crate::ui;
+
 /// Extract text delta from a single OpenAI-compatible SSE `data: {...}` line.
 pub fn parse_sse_delta(line: &str) -> Option<String> {
     let trimmed = line.trim();
@@ -19,7 +21,7 @@ pub fn parse_sse_delta(line: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Stream a chat completion turn to stdout and return the full assistant reply + token count estimate.
+/// Stream a chat completion turn to stdout (with Thinking spinner + TTFT/tok/s on stderr).
 pub async fn stream_chat_turn(
     client: &Client,
     port: u16,
@@ -36,8 +38,12 @@ pub async fn stream_chat_turn(
     });
 
     let start = Instant::now();
+    let thinking_sp =
+        ui::new_timeline_spinner("Thinking", "Generating response...", color && !json_mode);
+
     let resp = client.post(&url).json(&payload).send().await?;
     if !resp.status().is_success() {
+        thinking_sp.finish_and_clear();
         bail!("Runtime returned HTTP {} for chat request", resp.status());
     }
 
@@ -54,6 +60,7 @@ pub async fn stream_chat_turn(
 
     let mut full_reply = String::new();
     let mut chunks_count: usize = 0;
+    let mut ttft: Option<f64> = None;
     let mut buffer = String::new();
     let mut stream = resp.bytes_stream();
     let mut stdout = io::stdout();
@@ -65,6 +72,10 @@ pub async fn stream_chat_turn(
             let line = buffer[..pos].to_string();
             buffer.drain(..=pos);
             if let Some(delta) = parse_sse_delta(&line) {
+                if ttft.is_none() {
+                    ttft = Some(start.elapsed().as_secs_f64());
+                    thinking_sp.finish_and_clear();
+                }
                 print!("{delta}");
                 let _ = stdout.flush();
                 full_reply.push_str(&delta);
@@ -72,14 +83,18 @@ pub async fn stream_chat_turn(
             }
         }
     }
+    if ttft.is_none() {
+        thinking_sp.finish_and_clear();
+    }
     println!();
 
     let elapsed = start.elapsed().as_secs_f64().max(0.001);
     let tps = (chunks_count as f64) / elapsed;
+    let ttft_str = ttft.map(|t| format!(" · TTFT {t:.2}s")).unwrap_or_default();
     if color {
-        println!(
-            "{}",
-            format!("[{chunks_count} tokens · {elapsed:.2}s · {tps:.1} tok/s]").dimmed()
+        eprintln!(
+            "\n{}",
+            format!("[{chunks_count} tokens{ttft_str} · {tps:.1} tok/s · {elapsed:.2}s]").dimmed()
         );
     }
 
@@ -94,14 +109,14 @@ pub async fn run_interactive_chat(
     color: bool,
 ) -> Result<()> {
     if color {
-        println!(
+        eprintln!(
             "{}",
             format!("Interactive chat with '{model_name}' (type `/exit` or Ctrl+D to quit)")
                 .cyan()
                 .bold()
         );
     } else {
-        println!("Interactive chat with '{model_name}' (type `/exit` or Ctrl+D to quit)");
+        eprintln!("Interactive chat with '{model_name}' (type `/exit` or Ctrl+D to quit)");
     }
 
     let mut messages: Vec<Value> = Vec::new();
