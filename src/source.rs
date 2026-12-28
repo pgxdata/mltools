@@ -157,36 +157,58 @@ pub async fn pull_model(
             (dest, ModelSource::Url { url: url.clone() }, Some(hash))
         }
         ParsedSource::HuggingFace { repo_id, file } => {
-            let hf_token = std::env::var("HF_TOKEN").ok();
-            match file {
-                Some(file_name) => {
-                    let url = format!("https://huggingface.co/{repo_id}/resolve/main/{file_name}");
-                    let dest = models_dir.join(&alias).join(file_name);
-                    let hash =
-                        download_file(&url, &dest, hf_token.as_deref(), show_progress).await?;
-                    (
-                        dest,
-                        ModelSource::HuggingFace {
-                            repo_id: repo_id.clone(),
-                            file: Some(file_name.clone()),
-                            revision: Some("main".to_string()),
-                        },
-                        Some(hash),
-                    )
+            if let Some(cached_path) = find_in_hf_cache(repo_id, file.as_deref()) {
+                let leaf_name = cached_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| alias.clone());
+                let dest = models_dir.join(&alias).join(&leaf_name);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
                 }
-                None => {
-                    let repo_dir = models_dir.join(&alias);
-                    download_hf_repo(repo_id, &repo_dir, hf_token.as_deref(), show_progress)
-                        .await?;
-                    (
-                        repo_dir,
-                        ModelSource::HuggingFace {
-                            repo_id: repo_id.clone(),
-                            file: None,
-                            revision: Some("main".to_string()),
-                        },
-                        None,
-                    )
+                link_or_copy(&cached_path, &dest, true)?;
+                (
+                    dest,
+                    ModelSource::HuggingFace {
+                        repo_id: repo_id.clone(),
+                        file: file.clone(),
+                        revision: Some("hf-cache".to_string()),
+                    },
+                    None,
+                )
+            } else {
+                let hf_token = std::env::var("HF_TOKEN").ok();
+                match file {
+                    Some(file_name) => {
+                        let url =
+                            format!("https://huggingface.co/{repo_id}/resolve/main/{file_name}");
+                        let dest = models_dir.join(&alias).join(file_name);
+                        let hash =
+                            download_file(&url, &dest, hf_token.as_deref(), show_progress).await?;
+                        (
+                            dest,
+                            ModelSource::HuggingFace {
+                                repo_id: repo_id.clone(),
+                                file: Some(file_name.clone()),
+                                revision: Some("main".to_string()),
+                            },
+                            Some(hash),
+                        )
+                    }
+                    None => {
+                        let repo_dir = models_dir.join(&alias);
+                        download_hf_repo(repo_id, &repo_dir, hf_token.as_deref(), show_progress)
+                            .await?;
+                        (
+                            repo_dir,
+                            ModelSource::HuggingFace {
+                                repo_id: repo_id.clone(),
+                                file: None,
+                                revision: Some("main".to_string()),
+                            },
+                            None,
+                        )
+                    }
                 }
             }
         }
@@ -390,6 +412,79 @@ async fn download_hf_repo(
     Ok(())
 }
 
+/// Resolve the local Hugging Face hub cache directory (`HF_HUB_CACHE` > `HF_HOME/hub` > `~/.cache/huggingface/hub`).
+pub fn hf_cache_hub_dir() -> PathBuf {
+    if let Ok(hub) = std::env::var("HF_HUB_CACHE") {
+        return PathBuf::from(hub);
+    }
+    if let Ok(home) = std::env::var("HF_HOME") {
+        return PathBuf::from(home).join("hub");
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".cache")
+        .join("huggingface")
+        .join("hub")
+}
+
+/// Look up a repo or specific file in the default local Hugging Face cache.
+pub fn find_in_hf_cache(repo_id: &str, file: Option<&str>) -> Option<PathBuf> {
+    find_in_hf_cache_in(&hf_cache_hub_dir(), repo_id, file)
+}
+
+/// Look up a repo or specific file in a given Hugging Face hub cache directory.
+pub fn find_in_hf_cache_in(hub_dir: &Path, repo_id: &str, file: Option<&str>) -> Option<PathBuf> {
+    let repo_folder = format!("models--{}", repo_id.replace('/', "--"));
+    let repo_dir = hub_dir.join(repo_folder);
+    if !repo_dir.is_dir() {
+        return None;
+    }
+
+    let snapshots_dir = repo_dir.join("snapshots");
+    if !snapshots_dir.is_dir() {
+        return None;
+    }
+
+    // Prefer the commit hash recorded in refs/main; otherwise pick the first snapshot directory.
+    let snapshot_dir = repo_dir
+        .join("refs")
+        .join("main")
+        .exists()
+        .then(|| std::fs::read_to_string(repo_dir.join("refs").join("main")).ok())
+        .flatten()
+        .map(|hash| snapshots_dir.join(hash.trim()))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            std::fs::read_dir(&snapshots_dir)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_dir())
+        })?;
+
+    match file {
+        Some(f) => {
+            let candidate = snapshot_dir.join(f);
+            candidate.exists().then_some(candidate)
+        }
+        None => Some(snapshot_dir),
+    }
+}
+
+fn link_or_copy(src: &Path, dst: &Path, symlink: bool) -> Result<()> {
+    if symlink {
+        #[cfg(unix)]
+        {
+            if dst.exists() || dst.is_symlink() {
+                let _ = std::fs::remove_file(dst);
+            }
+            std::os::unix::fs::symlink(src, dst)?;
+            return Ok(());
+        }
+    }
+    copy_path(src, dst)
+}
+
 fn copy_path(src: &Path, dst: &Path) -> Result<()> {
     if src.is_file() {
         std::fs::copy(src, dst)?;
@@ -407,6 +502,7 @@ fn copy_path(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn test_parse_source_variants() {
@@ -432,5 +528,27 @@ mod tests {
             parse_source("/tmp/local.gguf"),
             ParsedSource::Local(PathBuf::from("/tmp/local.gguf"))
         );
+    }
+
+    #[test]
+    fn test_find_in_hf_cache() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("models--Qwen--Qwen2.5-7B-Instruct");
+        let snap_dir = repo_dir.join("snapshots").join("deadbeef");
+        std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(repo_dir.join("refs").join("main"), "deadbeef\n").unwrap();
+        std::fs::write(snap_dir.join("qwen.gguf"), b"GGUF").unwrap();
+
+        let found_dir = find_in_hf_cache_in(tmp.path(), "Qwen/Qwen2.5-7B-Instruct", None);
+        assert_eq!(found_dir, Some(snap_dir.clone()));
+
+        let found_file =
+            find_in_hf_cache_in(tmp.path(), "Qwen/Qwen2.5-7B-Instruct", Some("qwen.gguf"));
+        assert_eq!(found_file, Some(snap_dir.join("qwen.gguf")));
+
+        let missing =
+            find_in_hf_cache_in(tmp.path(), "Qwen/Qwen2.5-7B-Instruct", Some("nope.gguf"));
+        assert_eq!(missing, None);
     }
 }
