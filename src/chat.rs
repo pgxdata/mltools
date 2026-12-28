@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use owo_colors::OwoColorize;
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::time::Instant;
 
 use crate::ui;
@@ -61,27 +61,35 @@ pub async fn stream_chat_turn(
     let mut full_reply = String::new();
     let mut chunks_count: usize = 0;
     let mut ttft: Option<f64> = None;
-    let mut buffer = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     let mut stdout = io::stdout();
 
+    let mut handle_line = |line: &str| {
+        if let Some(delta) = parse_sse_delta(line) {
+            if ttft.is_none() {
+                ttft = Some(start.elapsed().as_secs_f64());
+                thinking_sp.finish_and_clear();
+            }
+            print!("{delta}");
+            let _ = stdout.flush();
+            full_reply.push_str(&delta);
+            chunks_count += 1;
+        }
+    };
+
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].to_string();
-            buffer.drain(..=pos);
-            if let Some(delta) = parse_sse_delta(&line) {
-                if ttft.is_none() {
-                    ttft = Some(start.elapsed().as_secs_f64());
-                    thinking_sp.finish_and_clear();
-                }
-                print!("{delta}");
-                let _ = stdout.flush();
-                full_reply.push_str(&delta);
-                chunks_count += 1;
-            }
+        byte_buf.extend_from_slice(&bytes);
+        while let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = byte_buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            handle_line(&line);
         }
+    }
+    if !byte_buf.is_empty() {
+        let line = String::from_utf8_lossy(&byte_buf);
+        handle_line(&line);
     }
     if ttft.is_none() {
         thinking_sp.finish_and_clear();
@@ -108,6 +116,8 @@ pub async fn run_interactive_chat(
     model_name: &str,
     color: bool,
 ) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+
     if color {
         eprintln!(
             "{}",
@@ -120,7 +130,7 @@ pub async fn run_interactive_chat(
     }
 
     let mut messages: Vec<Value> = Vec::new();
-    let stdin = io::stdin();
+    let mut stdin_reader = tokio::io::BufReader::new(tokio::io::stdin());
     let mut stdout = io::stdout();
 
     loop {
@@ -132,7 +142,7 @@ pub async fn run_interactive_chat(
         stdout.flush()?;
 
         let mut line = String::new();
-        let n = stdin.lock().read_line(&mut line)?;
+        let n = stdin_reader.read_line(&mut line).await?;
         if n == 0 {
             break;
         }

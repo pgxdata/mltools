@@ -141,8 +141,10 @@ async fn forward_handler(
 
     let mut upstream_req = state.client.request(method, &target_url);
     for (k, v) in &headers {
-        if k.as_str().eq_ignore_ascii_case("host")
-            || k.as_str().eq_ignore_ascii_case("content-length")
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || is_hop_by_hop_header(name)
         {
             continue;
         }
@@ -159,7 +161,7 @@ async fn forward_handler(
             let stream = upstream_resp.bytes_stream();
             let mut builder = Response::builder().status(status);
             for (k, v) in &resp_headers {
-                if k.as_str().eq_ignore_ascii_case("transfer-encoding") {
+                if is_hop_by_hop_header(k.as_str()) {
                     continue;
                 }
                 builder = builder.header(k, v);
@@ -174,6 +176,20 @@ async fn forward_handler(
         )
             .into_response(),
     }
+}
+
+fn is_hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
 }
 
 pub fn extract_model_name(body: &[u8]) -> Option<String> {

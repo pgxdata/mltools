@@ -596,6 +596,9 @@ async fn main() -> Result<()> {
                 let mut ready = false;
                 let mut interrupted = false;
                 for _ in 0..120 {
+                    if !mltools::process::is_pid_alive(first.pid) {
+                        break;
+                    }
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
                             interrupted = true;

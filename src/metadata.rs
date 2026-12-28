@@ -170,6 +170,15 @@ fn parse_gguf_header(path: &Path, meta: &mut ExtractedMetadata) -> std::io::Resu
                     meta.model_family = Some(s);
                 }
             }
+            // UINT64
+            10 => {
+                let v = read_u64(&mut r)?;
+                if key.ends_with(".block_count") {
+                    meta.num_layers = u32::try_from(v).ok();
+                } else if key.ends_with(".context_length") {
+                    meta.max_context_size = u32::try_from(v).ok();
+                }
+            }
             // Skip other scalar/array types safely
             other => {
                 if !skip_gguf_value(&mut r, other)? {
@@ -230,7 +239,7 @@ fn skip_gguf_value(r: &mut impl Read, val_type: u32) -> std::io::Result<bool> {
             // Array: elem_type (u32) + count (u64)
             let elem_type = read_u32(r)?;
             let count = read_u64(r)?;
-            if count > 100_000 {
+            if count > 2_000_000 {
                 return Ok(false);
             }
             for _ in 0..count {

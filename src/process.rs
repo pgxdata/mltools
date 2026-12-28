@@ -167,13 +167,20 @@ pub fn stop_instance(inst: &RunningInstance) -> Result<()> {
     Ok(())
 }
 
-/// Check if a process ID is currently alive.
+/// Check if a process ID is currently alive (excluding Linux zombie processes).
 pub fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // On Linux, /proc/<pid> is the fastest zero-spawn check.
         if Path::new("/proc").exists() {
-            return Path::new(&format!("/proc/{pid}")).exists();
+            let stat_path = format!("/proc/{pid}/stat");
+            let Ok(stat) = std::fs::read_to_string(&stat_path) else {
+                return false;
+            };
+            // Format: "<pid> (<comm>) <state> ..." — find last ')' to handle spaces in comm.
+            if let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r.trim_start()) {
+                return !rest.starts_with('Z');
+            }
+            return true;
         }
         Command::new("kill")
             .args(["-0", &pid.to_string()])

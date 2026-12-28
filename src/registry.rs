@@ -80,6 +80,12 @@ impl ModelRegistry {
                 let _ = std::fs::remove_file(&meta.local_path);
             }
         }
+        // Clean up empty parent alias directory if it's inside models_dir.
+        if let Some(parent) = meta.local_path.parent()
+            && parent != Self::models_dir()
+        {
+            let _ = std::fs::remove_dir(parent);
+        }
 
         Ok(meta)
     }
@@ -97,17 +103,29 @@ impl ModelRegistry {
 }
 
 pub fn dir_size(path: &Path) -> u64 {
-    if path.is_file() {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        // For top-level symlinked model files, report target size without recursing symlink cycles.
         return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    if meta.is_file() {
+        return meta.len();
     }
     let mut total = 0;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
-                total += dir_size(&p);
-            } else if let Ok(m) = entry.metadata() {
-                total += m.len();
+            if let Ok(em) = std::fs::symlink_metadata(&p) {
+                if em.file_type().is_symlink() {
+                    continue;
+                }
+                if em.is_dir() {
+                    total += dir_size(&p);
+                } else {
+                    total += em.len();
+                }
             }
         }
     }

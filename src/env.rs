@@ -181,8 +181,36 @@ fn probe_version(binary: &PathBuf) -> Option<String> {
     }
 }
 
-/// Match detected GPUs against HardwareProfile `detect` rules by descending priority.
+fn detect_system_memory_gb() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some((kb / (1024.0 * 1024.0) * 10.0).round() / 10.0);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        let bytes: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some((bytes / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Match detected GPUs and host memory against HardwareProfile `detect` rules by descending priority.
 pub fn match_profile(gpus: &[DetectedGpu], profiles: &BTreeMap<String, HardwareProfile>) -> String {
+    let sys_mem_gb = detect_system_memory_gb();
     let mut candidates: Vec<&HardwareProfile> = profiles.values().collect();
     candidates.sort_by(|a, b| {
         let pa = a.detect.as_ref().map(|d| d.priority).unwrap_or(0);
@@ -194,6 +222,12 @@ pub fn match_profile(gpus: &[DetectedGpu], profiles: &BTreeMap<String, HardwareP
         let Some(rule) = &profile.detect else {
             continue;
         };
+        if let Some(mem_rule) = &rule.memory
+            && let Some(min_gb) = mem_rule.min_total_gb
+            && sys_mem_gb.is_some_and(|actual| actual < min_gb)
+        {
+            continue;
+        }
         if let Some(gpu_rule) = &rule.gpu {
             if gpus.len() < gpu_rule.min_count as usize {
                 continue;
