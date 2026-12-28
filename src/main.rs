@@ -172,24 +172,33 @@ async fn main() -> Result<()> {
                         ("cpu-only", 16.0, "cpu-only", 0, "[cpu]")
                     };
 
+                let ngl = if gpu_count > 0 { -1 } else { 0 };
                 let yaml = format!(
-                    "apiVersion: mltools/v1\n\
-                     kind: HardwareProfile\n\n\
-                     metadata:\n\
-                       id: {id}\n\
-                       name: \"{id}\"\n\
-                       tier: {tier}\n\n\
-                     hardware:\n\
-                       gpu_count: {gpu_count}\n\
-                       memory:\n\
-                         type: {mem_type}\n\
-                         total_gb: {total_gb:.0}\n\
-                       backends: {backends}\n\n\
-                     defaults:\n\
-                       llama.cpp:\n\
-                         gpu_layers: {ngl}\n\
-                         flash_attn: true\n",
-                    ngl = if gpu_count > 0 { -1 } else { 0 }
+                    concat!(
+                        "apiVersion: mltools/v1\n",
+                        "kind: HardwareProfile\n\n",
+                        "metadata:\n",
+                        "  id: {id}\n",
+                        "  name: \"{id}\"\n",
+                        "  tier: {tier}\n\n",
+                        "hardware:\n",
+                        "  gpu_count: {gpu_count}\n",
+                        "  memory:\n",
+                        "    type: {mem_type}\n",
+                        "    total_gb: {total_gb:.0}\n",
+                        "  backends: {backends}\n\n",
+                        "defaults:\n",
+                        "  llama.cpp:\n",
+                        "    gpu_layers: {ngl}\n",
+                        "    flash_attn: true\n",
+                    ),
+                    id = id,
+                    tier = tier,
+                    gpu_count = gpu_count,
+                    mem_type = mem_type,
+                    total_gb = total_gb,
+                    backends = backends,
+                    ngl = ngl,
                 );
                 std::fs::write(&dest, yaml)?;
                 if cli.json {
@@ -264,25 +273,29 @@ async fn main() -> Result<()> {
                 let arch = meta.architecture.as_deref().unwrap_or("llama");
                 let ctx = meta.max_context_size.unwrap_or(16384);
                 let yaml = format!(
-                    "apiVersion: mltools/v1\n\
-                     kind: ModelRecipe\n\n\
-                     metadata:\n\
-                       id: {id}\n\
-                       description: \"Custom recipe for {id}\"\n\n\
-                     match:\n\
-                       architecture: {arch}\n\
-                       format: [{fmt}]\n\n\
-                     model_defaults:\n\
-                       chat_template: auto\n\
-                       recommended_ctx: {ctx}\n\n\
-                     overrides:\n\
-                       by_tier:\n\
-                         vram-24g:\n\
-                           {fmt}:\n\
-                             params:\n\
-                               context_size: {ctx}\n",
+                    concat!(
+                        "apiVersion: mltools/v1\n",
+                        "kind: ModelRecipe\n\n",
+                        "metadata:\n",
+                        "  id: {id}\n",
+                        "  description: \"Custom recipe for {id}\"\n\n",
+                        "match:\n",
+                        "  architecture: {arch}\n",
+                        "  format: [{fmt}]\n\n",
+                        "model_defaults:\n",
+                        "  chat_template: auto\n",
+                        "  recommended_ctx: {ctx}\n\n",
+                        "overrides:\n",
+                        "  by_tier:\n",
+                        "    vram-24g:\n",
+                        "      {fmt}:\n",
+                        "        params:\n",
+                        "          context_size: {ctx}\n",
+                    ),
                     id = meta.name,
-                    fmt = meta.format
+                    arch = arch,
+                    fmt = meta.format,
+                    ctx = ctx,
                 );
                 std::fs::write(&dest, yaml)?;
                 if cli.json {
