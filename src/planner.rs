@@ -71,6 +71,27 @@ pub struct ExecutionPlan {
     pub params: BTreeMap<String, ResolvedParam>,
 }
 
+/// Resolve an ExecutionPlan, preferring runtimes that are actually installed on the host.
+pub fn resolve_plan_with_installed(
+    model: &ModelMetadata,
+    profile: &HardwareProfile,
+    recipe: Option<&ModelRecipe>,
+    cli_runtime: Option<RuntimeKind>,
+    cli_overrides: &ParamMap,
+    installed: &[RuntimeKind],
+) -> ExecutionPlan {
+    let preferred = cli_runtime.or_else(|| {
+        if installed.is_empty() {
+            return None;
+        }
+        profile
+            .runtime_preference
+            .get(&model.format)
+            .and_then(|prefs| prefs.iter().copied().find(|rt| installed.contains(rt)))
+    });
+    resolve_plan(model, profile, recipe, preferred, cli_overrides)
+}
+
 /// Resolve an ExecutionPlan using deterministic 3-layer Deep Merge precedence:
 /// 1. HardwareProfile.defaults.<runtime>
 /// 2. Heuristic Planner (based on hardware memory + model metadata)

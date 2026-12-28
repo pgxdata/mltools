@@ -6,7 +6,7 @@ use mltools::cli::{Cli, Commands, EnvAction, ProfileAction, RecipeAction};
 use mltools::config::profile::ParamMap;
 use mltools::config::{load_profiles, load_recipes};
 use mltools::env::CachedEnvironment;
-use mltools::planner::{find_matching_recipe, resolve_plan};
+use mltools::planner::{find_matching_recipe, resolve_plan, resolve_plan_with_installed};
 use mltools::process::{InstanceStore, allocate_internal_port, spawn_instance, stop_instance};
 use mltools::proxy::run_proxy_server;
 use mltools::registry::ModelRegistry;
@@ -124,6 +124,22 @@ async fn main() -> Result<()> {
                         ]);
                     }
                     println!("{tbl}");
+                }
+            }
+            ProfileAction::Use { id } => {
+                let profiles = load_profiles()?;
+                if !profiles.contains_key(&id) {
+                    bail!(
+                        "Profile '{id}' not found. Run `mltools profile ls` to see available profiles."
+                    );
+                }
+                let mut env = CachedEnvironment::load_or_detect(&profiles)?;
+                env.active_profile_id = id.clone();
+                env.save()?;
+                if cli.json {
+                    println!("{}", serde_json::json!({ "active_profile_id": id }));
+                } else if !cli.quiet {
+                    ui::print_success(&format!("Active hardware profile set to '{id}'"), color);
                 }
             }
             ProfileAction::Init { id } => {
@@ -459,7 +475,15 @@ async fn main() -> Result<()> {
                 cli_overrides.insert("context_size".to_string(), Value::from(ctx));
             }
 
-            let plan = resolve_plan(&meta, hw_profile, matched_recipe, None, &cli_overrides);
+            let installed: Vec<_> = env.installed_runtimes.keys().copied().collect();
+            let plan = resolve_plan_with_installed(
+                &meta,
+                hw_profile,
+                matched_recipe,
+                None,
+                &cli_overrides,
+                &installed,
+            );
             let mut store = InstanceStore::load()?;
             store.refresh_live();
 
@@ -594,7 +618,11 @@ async fn main() -> Result<()> {
                 println!("{tbl}");
             }
         }
-        Commands::Logs { name, lines } => {
+        Commands::Logs {
+            name,
+            lines,
+            follow,
+        } => {
             let store = InstanceStore::load()?;
             let Some(inst) = store.instances.get(&name) else {
                 bail!("Instance '{name}' not found. Run `mltools ps` to list active instances.");
@@ -607,6 +635,25 @@ async fn main() -> Result<()> {
                 let start = all_lines.len().saturating_sub(lines);
                 for line in &all_lines[start..] {
                     println!("{line}");
+                }
+                if follow {
+                    let mut offset = content.len() as u64;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        if let Ok(meta) = std::fs::metadata(&inst.log_path)
+                            && meta.len() > offset
+                        {
+                            use std::io::{Read, Seek, SeekFrom};
+                            let mut f = std::fs::File::open(&inst.log_path)?;
+                            f.seek(SeekFrom::Start(offset))?;
+                            let mut chunk = String::new();
+                            let n = f.read_to_string(&mut chunk)?;
+                            if n > 0 {
+                                print!("{chunk}");
+                                offset += n as u64;
+                            }
+                        }
+                    }
                 }
             }
         }

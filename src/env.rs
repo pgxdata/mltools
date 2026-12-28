@@ -71,12 +71,18 @@ impl CachedEnvironment {
             installed_runtimes,
         };
 
+        env.save()?;
+        Ok(env)
+    }
+
+    /// Persist this environment snapshot to `~/.mltools/env.json`.
+    pub fn save(&self) -> Result<()> {
         let path = Self::cache_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, serde_json::to_string_pretty(&env)?)?;
-        Ok(env)
+        std::fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
     }
 }
 

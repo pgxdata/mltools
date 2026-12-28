@@ -88,6 +88,9 @@ pub enum Commands {
         /// Number of trailing lines to show
         #[arg(short = 'n', long, default_value_t = 50)]
         lines: usize,
+        /// Follow log output live
+        #[arg(short = 'f', long)]
+        follow: bool,
     },
 
     /// Show detailed model metadata and resolved execution plan
@@ -141,6 +144,11 @@ pub enum EnvAction {
 pub enum ProfileAction {
     /// List all available hardware profiles (built-in + custom)
     Ls,
+    /// Set the active hardware profile in the cached environment
+    Use {
+        /// Profile ID to activate (e.g., dgx-spark, rtx-4090)
+        id: String,
+    },
     /// Generate a draft HardwareProfile YAML from the current host hardware
     Init {
         /// New profile ID (e.g., my-rtx-4090)
