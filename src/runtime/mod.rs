@@ -28,10 +28,14 @@ pub fn build_launch_command(
             args.extend(["--host".to_string(), "127.0.0.1".to_string()]);
             args.extend(["--port".to_string(), internal_port.to_string()]);
 
-            if let Some(v) = param_str(plan, "gpu_layers") {
+            if let Some(v) = param_str(plan, "gpu_layers")
+                && v != "auto"
+            {
                 args.extend(["-ngl".to_string(), v]);
             }
-            if let Some(v) = param_str(plan, "context_size") {
+            if let Some(v) = param_str(plan, "context_size")
+                && v != "auto"
+            {
                 args.extend(["-c".to_string(), v]);
             }
             if param_bool(plan, "flash_attn") == Some(true) {

@@ -143,6 +143,7 @@ async fn main() -> Result<()> {
                 }
             }
             ProfileAction::Init { id } => {
+                mltools::source::validate_safe_name(&id)?;
                 let profiles = load_profiles()?;
                 let env = CachedEnvironment::load_or_detect(&profiles)?;
                 let dest = mltools::config::mltools_home()
@@ -548,6 +549,10 @@ async fn main() -> Result<()> {
             let mut store = InstanceStore::load()?;
             store.refresh_live();
 
+            if !detach && replicas > 1 {
+                bail!("`--replicas > 1` requires `--detach` (`-d`).");
+            }
+
             let count = replicas.max(1);
             let mut launched = Vec::new();
             for i in 0..count {
@@ -589,12 +594,19 @@ async fn main() -> Result<()> {
                 let client = reqwest::Client::new();
                 let health_url = format!("http://127.0.0.1:{}/v1/models", first.internal_port);
                 let mut ready = false;
+                let mut interrupted = false;
                 for _ in 0..120 {
-                    if let Ok(r) = client.get(&health_url).send().await
-                        && r.status().is_success()
-                    {
-                        ready = true;
-                        break;
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            interrupted = true;
+                            break;
+                        }
+                        res = client.get(&health_url).send() => {
+                            if let Ok(r) = res && r.status().is_success() {
+                                ready = true;
+                                break;
+                            }
+                        }
                     }
                     if live_ui && let Some(last) = ui::tail_last_line(&first.log_path, 56) {
                         sp.set_message(format!("{} | {}", first.runtime, last));
@@ -603,7 +615,13 @@ async fn main() -> Result<()> {
                 }
                 sp.finish_and_clear();
 
-                if !ready {
+                if interrupted || !ready {
+                    let _ = stop_instance(first);
+                    store.instances.remove(&first.instance_name);
+                    let _ = store.save();
+                    if interrupted {
+                        bail!("Interrupted while waiting for runtime to start.");
+                    }
                     if show_timeline {
                         ui::print_step_fail(
                             "Loading",
@@ -618,9 +636,6 @@ async fn main() -> Result<()> {
                         }
                         ui::print_timeline_end(live_ui);
                     }
-                    let _ = stop_instance(first);
-                    store.instances.remove(&first.instance_name);
-                    let _ = store.save();
                     bail!(
                         "Runtime '{}' failed to start. Check `mltools logs {}`.",
                         first.instance_name,
@@ -641,34 +656,41 @@ async fn main() -> Result<()> {
                     ui::print_timeline_end(live_ui);
                 }
 
-                if let Some(user_prompt) = prompt {
-                    let messages = vec![serde_json::json!({
-                        "role": "user",
-                        "content": user_prompt
-                    })];
-                    mltools::chat::stream_chat_turn(
-                        &client,
-                        first.internal_port,
-                        &first.model_name,
-                        &messages,
-                        live_ui,
-                        cli.json,
-                    )
-                    .await?;
-                } else {
-                    mltools::chat::run_interactive_chat(
-                        &client,
-                        first.internal_port,
-                        &first.model_name,
-                        live_ui,
-                    )
-                    .await?;
-                }
+                let chat_res: Result<()> = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => Ok(()),
+                    res = async {
+                        if let Some(user_prompt) = prompt {
+                            let messages = vec![serde_json::json!({
+                                "role": "user",
+                                "content": user_prompt
+                            })];
+                            mltools::chat::stream_chat_turn(
+                                &client,
+                                first.internal_port,
+                                &first.model_name,
+                                &messages,
+                                live_ui,
+                                cli.json,
+                            )
+                            .await?;
+                        } else {
+                            mltools::chat::run_interactive_chat(
+                                &client,
+                                first.internal_port,
+                                &first.model_name,
+                                live_ui,
+                            )
+                            .await?;
+                        }
+                        Ok(())
+                    } => res,
+                };
 
-                // Clean up temporary foreground instance
+                // Always clean up temporary foreground instance (even on error or Ctrl+C)
                 let _ = stop_instance(first);
                 store.instances.remove(&first.instance_name);
-                store.save()?;
+                let _ = store.save();
+                chat_res?;
             } else if cli.json {
                 println!("{}", serde_json::to_string_pretty(&launched)?);
             } else if !cli.quiet {

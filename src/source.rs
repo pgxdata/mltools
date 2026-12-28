@@ -42,18 +42,54 @@ pub fn parse_source(input: &str) -> ParsedSource {
     ParsedSource::Local(PathBuf::from(input))
 }
 
-pub fn derive_alias(source: &ParsedSource, custom_name: Option<&str>) -> String {
-    if let Some(n) = custom_name {
-        return n.to_string();
+/// Validate a user-supplied name (alias, profile ID, instance name) to prevent path traversal.
+pub fn validate_safe_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        bail!(
+            "Invalid name '{name}': must be non-empty and cannot contain '/', '\\', '..', or start with '.'"
+        );
     }
-    match source {
-        ParsedSource::HuggingFace { repo_id, file } => {
-            let raw = file
-                .as_deref()
-                .and_then(|f| Path::new(f).file_stem().and_then(|s| s.to_str()))
-                .unwrap_or_else(|| repo_id.rsplit('/').next().unwrap_or(repo_id));
-            sanitize_alias(raw)
+    Ok(())
+}
+
+/// Safely join a relative path onto `base`, rejecting absolute paths and `..` components.
+pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    let rel_path = Path::new(rel);
+    let mut out = base.to_path_buf();
+    let mut has_normal = false;
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => {
+                out.push(part);
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            _ => bail!("Unsafe path component in '{rel}'"),
         }
+    }
+    if !has_normal {
+        bail!("Empty relative path '{rel}'");
+    }
+    Ok(out)
+}
+
+pub fn derive_alias(source: &ParsedSource, custom_name: Option<&str>) -> Result<String> {
+    if let Some(n) = custom_name {
+        validate_safe_name(n)?;
+        return Ok(n.to_string());
+    }
+    let raw = match source {
+        ParsedSource::HuggingFace { repo_id, file } => file
+            .as_deref()
+            .and_then(|f| Path::new(f).file_stem().and_then(|s| s.to_str()))
+            .unwrap_or_else(|| repo_id.rsplit('/').next().unwrap_or(repo_id))
+            .to_string(),
         ParsedSource::Url(url) => {
             let last = url
                 .split('?')
@@ -62,20 +98,21 @@ pub fn derive_alias(source: &ParsedSource, custom_name: Option<&str>) -> String 
                 .rsplit('/')
                 .next()
                 .unwrap_or("model");
-            let stem = Path::new(last)
+            Path::new(last)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(last);
-            sanitize_alias(stem)
+                .unwrap_or(last)
+                .to_string()
         }
-        ParsedSource::Local(path) => {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("local-model");
-            sanitize_alias(stem)
-        }
-    }
+        ParsedSource::Local(path) => path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local-model")
+            .to_string(),
+    };
+    let alias = sanitize_alias(&raw);
+    validate_safe_name(&alias)?;
+    Ok(alias)
 }
 
 fn sanitize_alias(raw: &str) -> String {
@@ -99,7 +136,7 @@ pub async fn pull_model(
     show_progress: bool,
 ) -> Result<ModelMetadata> {
     let parsed = parse_source(source_str);
-    let alias = derive_alias(&parsed, custom_name);
+    let alias = derive_alias(&parsed, custom_name)?;
     let models_dir = ModelRegistry::models_dir();
     std::fs::create_dir_all(&models_dir)?;
 
@@ -113,26 +150,12 @@ pub async fn pull_model(
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| alias.clone());
-            let dest = models_dir.join(&alias).join(&file_name);
+            let dest = safe_join(&models_dir.join(&alias), &file_name)?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
 
-            if symlink {
-                #[cfg(unix)]
-                {
-                    if dest.exists() || dest.is_symlink() {
-                        let _ = std::fs::remove_file(&dest);
-                    }
-                    std::os::unix::fs::symlink(&abs_orig, &dest)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    copy_path(&abs_orig, &dest)?;
-                }
-            } else {
-                copy_path(&abs_orig, &dest)?;
-            }
+            link_or_copy(&abs_orig, &dest, symlink)?;
 
             (
                 dest,
@@ -152,7 +175,7 @@ pub async fn pull_model(
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("model.bin");
-            let dest = models_dir.join(&alias).join(file_name);
+            let dest = safe_join(&models_dir.join(&alias), file_name)?;
             let hash = download_file(url, &dest, None, show_progress).await?;
             (dest, ModelSource::Url { url: url.clone() }, Some(hash))
         }
@@ -162,7 +185,7 @@ pub async fn pull_model(
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| alias.clone());
-                let dest = models_dir.join(&alias).join(&leaf_name);
+                let dest = safe_join(&models_dir.join(&alias), &leaf_name)?;
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -180,9 +203,9 @@ pub async fn pull_model(
                 let hf_token = std::env::var("HF_TOKEN").ok();
                 match file {
                     Some(file_name) => {
+                        let dest = safe_join(&models_dir.join(&alias), file_name)?;
                         let url =
                             format!("https://huggingface.co/{repo_id}/resolve/main/{file_name}");
-                        let dest = models_dir.join(&alias).join(file_name);
                         let hash =
                             download_file(&url, &dest, hf_token.as_deref(), show_progress).await?;
                         (
@@ -215,6 +238,12 @@ pub async fn pull_model(
     };
 
     let extracted = extract_metadata(&local_path, source_str)?;
+    if extracted.unsafe_pickle_warning {
+        eprintln!(
+            "WARNING: '{}' uses legacy PyTorch pickle format (.bin/.pt), which can execute arbitrary code when loaded. Prefer GGUF or Safetensors.",
+            local_path.display()
+        );
+    }
     let format = extracted.format.unwrap_or(ModelFormat::Gguf);
 
     let meta = ModelMetadata {
@@ -253,33 +282,45 @@ async fn download_file(
         std::fs::create_dir_all(parent)?;
     }
 
+    let url_hash = format!("{:x}", Sha256::digest(url.as_bytes()));
     let part_name = format!(
-        "{}.part",
+        "{}-{}.part",
+        &url_hash[..12],
         dest.file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "download".into())
     );
     let part_path = tmp_dir.join(part_name);
 
-    let existing_len = if part_path.exists() {
+    let mut existing_len = if part_path.exists() {
         std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
     } else {
         0
     };
 
     let client = Client::builder().user_agent("mltools/0.1").build()?;
-    let mut req = client.get(url);
-    if let Some(tok) = bearer_token {
-        req = req.bearer_auth(tok);
-    }
-    if existing_len > 0 {
-        req = req.header("Range", format!("bytes={existing_len}-"));
-    }
+    let send_request = |range_start: u64| {
+        let mut req = client.get(url);
+        if let Some(tok) = bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        if range_start > 0 {
+            req = req.header("Range", format!("bytes={range_start}-"));
+        }
+        req.send()
+    };
 
-    let resp = req
-        .send()
+    let mut resp = send_request(existing_len)
         .await
         .with_context(|| format!("Failed to request {url}"))?;
+    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        let _ = std::fs::remove_file(&part_path);
+        existing_len = 0;
+        resp = send_request(0)
+            .await
+            .with_context(|| format!("Failed to retry {url} without Range"))?;
+    }
+
     let is_resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
     if !resp.status().is_success() && !is_resumed {
         bail!("HTTP {} while downloading {}", resp.status(), url);
@@ -337,7 +378,10 @@ async fn download_file(
     file.flush().await?;
     pb.finish_and_clear();
 
-    std::fs::rename(&part_path, dest)?;
+    if std::fs::rename(&part_path, dest).is_err() {
+        std::fs::copy(&part_path, dest)?;
+        let _ = std::fs::remove_file(&part_path);
+    }
     let hash_hex = compute_sha256(dest)?;
     Ok(hash_hex)
 }
@@ -411,8 +455,8 @@ async fn download_hf_repo(
 
     std::fs::create_dir_all(dest_dir)?;
     for file_path in files {
+        let target = safe_join(dest_dir, &file_path)?;
         let url = format!("https://huggingface.co/{repo_id}/resolve/main/{file_path}");
-        let target = dest_dir.join(&file_path);
         download_file(&url, &target, bearer_token, show_progress).await?;
     }
 
@@ -471,7 +515,7 @@ pub fn find_in_hf_cache_in(hub_dir: &Path, repo_id: &str, file: Option<&str>) ->
 
     match file {
         Some(f) => {
-            let candidate = snapshot_dir.join(f);
+            let candidate = safe_join(&snapshot_dir, f).ok()?;
             candidate.exists().then_some(candidate)
         }
         None => Some(snapshot_dir),

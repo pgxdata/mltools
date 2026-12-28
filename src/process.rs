@@ -109,6 +109,7 @@ pub fn spawn_instance(
     cmd: &LaunchCommand,
     internal_port: u16,
 ) -> Result<RunningInstance> {
+    crate::source::validate_safe_name(&instance_name)?;
     let logs_dir = InstanceStore::logs_dir();
     std::fs::create_dir_all(&logs_dir)?;
     let log_path = logs_dir.join(format!("{instance_name}.log"));

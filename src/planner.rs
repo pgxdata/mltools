@@ -71,7 +71,8 @@ pub struct ExecutionPlan {
     pub params: BTreeMap<String, ResolvedParam>,
 }
 
-/// Resolve an ExecutionPlan, preferring runtimes that are actually installed on the host.
+/// Resolve an ExecutionPlan, preferring runtimes that are actually installed on the host
+/// while preserving precedence: CLI -> recipe.by_profile -> recipe.by_tier -> profile.runtime_preference.
 pub fn resolve_plan_with_installed(
     model: &ModelMetadata,
     profile: &HardwareProfile,
@@ -80,16 +81,32 @@ pub fn resolve_plan_with_installed(
     cli_overrides: &ParamMap,
     installed: &[RuntimeKind],
 ) -> ExecutionPlan {
-    let preferred = cli_runtime.or_else(|| {
-        if installed.is_empty() {
-            return None;
+    let selected = if cli_runtime.is_some() || installed.is_empty() {
+        cli_runtime
+    } else {
+        let recipe_by_profile_rt = recipe
+            .and_then(|r| r.overrides.by_profile.get(&profile.metadata.id))
+            .and_then(|m| m.get(&model.format))
+            .and_then(|o| o.runtime);
+        let recipe_by_tier_rt = recipe
+            .and_then(|r| r.overrides.by_tier.get(&profile.metadata.tier))
+            .and_then(|m| m.get(&model.format))
+            .and_then(|o| o.runtime);
+
+        let mut candidates = Vec::new();
+        if let Some(rt) = recipe_by_profile_rt {
+            candidates.push(rt);
         }
-        profile
-            .runtime_preference
-            .get(&model.format)
-            .and_then(|prefs| prefs.iter().copied().find(|rt| installed.contains(rt)))
-    });
-    resolve_plan(model, profile, recipe, preferred, cli_overrides)
+        if let Some(rt) = recipe_by_tier_rt {
+            candidates.push(rt);
+        }
+        if let Some(prefs) = profile.runtime_preference.get(&model.format) {
+            candidates.extend(prefs.iter().copied());
+        }
+
+        candidates.into_iter().find(|rt| installed.contains(rt))
+    };
+    resolve_plan(model, profile, recipe, selected, cli_overrides)
 }
 
 /// Resolve an ExecutionPlan using deterministic 3-layer Deep Merge precedence:
