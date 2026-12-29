@@ -1,0 +1,48 @@
+apiVersion: mltools/v1
+kind: HardwareProfile
+
+metadata:
+  id: apple-m4-pro-48g
+  name: "Apple M4 Pro (48GB)"
+  tier: unified-32g
+  tags: [apple, apple-silicon, unified-memory, m4-pro]
+
+# Anchored so an M4 Pro is never captured by the base-M4 profile.
+# tier is unified-32g because no unified-48g tier exists; declaring the smaller tier
+# keeps recipe lookups conservative rather than assuming memory that may not be free.
+detect:
+  priority: 88
+  gpu:
+    vendor: apple
+    name_regex: "^Apple M4 Pro$"
+    min_count: 1
+  memory:
+    unified: true
+    min_total_gb: 48
+
+hardware:
+  architecture: apple-silicon
+  gpu_count: 1
+  memory:
+    type: unified
+    total_gb: 48
+    usable_ratio: 0.75
+    bandwidth_gbps: 273
+  backends: [metal, cpu]
+  precisions: [bf16, fp16, int8, int4]
+  features:
+    flash_attention: true
+
+runtime_preference:
+  gguf: [llama.cpp, ollama]
+  safetensors: [mlx-lm, llama.cpp]
+  mlx: [mlx-lm]
+
+defaults:
+  llama.cpp:
+    gpu_layers: -1
+    flash_attn: true
+    kv_cache_type: q8_0
+  mlx-lm:
+    kv_bits: 8
+    prompt_cache: true

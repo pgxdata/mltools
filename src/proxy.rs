@@ -9,14 +9,25 @@ use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{Mutex, RwLock};
 
-use crate::process::InstanceStore;
+use crate::process::{InstanceStore, RunningInstance};
+
+const INSTANCE_CACHE_TTL: Duration = Duration::from_secs(1);
+
+struct CachedInstances {
+    store: InstanceStore,
+    live: Vec<RunningInstance>,
+    refreshed_at: Instant,
+    file_mtime: Option<SystemTime>,
+}
 
 #[derive(Clone)]
 struct ProxyState {
     client: Client,
     rr_counters: Arc<Mutex<HashMap<String, Arc<AtomicUsize>>>>,
+    instance_cache: Arc<RwLock<Option<CachedInstances>>>,
 }
 
 impl ProxyState {
@@ -24,6 +35,7 @@ impl ProxyState {
         Self {
             client: Client::new(),
             rr_counters: Arc::new(Mutex::new(HashMap::new())),
+            instance_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -34,6 +46,34 @@ impl ProxyState {
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
             .clone();
         counter.fetch_add(1, Ordering::Relaxed) % len
+    }
+
+    /// Return cached live instances, reloading from disk only when TTL expires or `instances.json` changes.
+    async fn live_snapshot(&self) -> (InstanceStore, Vec<RunningInstance>) {
+        let current_mtime = std::fs::metadata(InstanceStore::store_path())
+            .and_then(|m| m.modified())
+            .ok();
+
+        {
+            let guard = self.instance_cache.read().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.refreshed_at.elapsed() < INSTANCE_CACHE_TTL
+                && cached.file_mtime == current_mtime
+            {
+                return (cached.store.clone(), cached.live.clone());
+            }
+        }
+
+        let mut store = InstanceStore::load().unwrap_or_default();
+        let live = store.refresh_live();
+        let mut guard = self.instance_cache.write().await;
+        *guard = Some(CachedInstances {
+            store: store.clone(),
+            live: live.clone(),
+            refreshed_at: Instant::now(),
+            file_mtime: current_mtime,
+        });
+        (store, live)
     }
 }
 
@@ -52,9 +92,8 @@ pub async fn run_proxy_server(port: u16) -> Result<()> {
 }
 
 /// Aggregate currently running models for OpenAI-compatible `/v1/models` discovery.
-async fn list_models_handler() -> Response {
-    let mut store = InstanceStore::load().unwrap_or_default();
-    let live = store.refresh_live();
+async fn list_models_handler(State(state): State<ProxyState>) -> Response {
+    let (_store, live) = state.live_snapshot().await;
 
     let data: Vec<serde_json::Value> = live
         .iter()
@@ -101,8 +140,7 @@ async fn forward_handler(
     };
 
     let model_name = extract_model_name(&body_bytes);
-    let mut store = InstanceStore::load().unwrap_or_default();
-    let live = store.refresh_live();
+    let (store, live) = state.live_snapshot().await;
 
     let target_port = match model_name.as_deref() {
         Some(name) => {

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::mltools_home;
@@ -102,31 +102,57 @@ impl ModelRegistry {
     }
 }
 
+/// Total size in bytes of a file or of a directory tree.
+///
+/// Symlinks are followed, because both shapes a registered model can take rely on it:
+/// a symlinked model file reports its target's size, and a symlinked directory — the
+/// layout produced by Hugging Face cache pulls, where the registered path links to a
+/// snapshot directory whose own files link into the shared `blobs/` store — is measured
+/// by its contents.
 pub fn dir_size(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let mut visited = HashSet::new();
+    dir_size_following(path, &mut visited)
+}
+
+/// Walk `path` following symlinks and sum every reachable byte.
+///
+/// Each directory is entered at most once (`visited` holds canonicalized paths), so a
+/// symlink cycle terminates instead of recursing forever. Symlinked *files* are followed
+/// rather than skipped: skipping them would under-report HF cache snapshots to zero.
+fn dir_size_following(path: &Path, visited: &mut HashSet<PathBuf>) -> u64 {
+    // symlink_metadata does not follow links, so a dangling symlink stays distinguishable
+    // from a live one and cannot be mistaken for a zero-byte file.
+    let Ok(self_meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
-    if meta.file_type().is_symlink() {
-        // For top-level symlinked model files, report target size without recursing symlink cycles.
-        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    }
+
+    let meta = if self_meta.file_type().is_symlink() {
+        match std::fs::metadata(path) {
+            Ok(target) => target,
+            Err(_) => return 0,
+        }
+    } else {
+        self_meta
+    };
+
     if meta.is_file() {
         return meta.len();
     }
+    if !meta.is_dir() {
+        return 0;
+    }
+
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return 0;
+    };
+    if !visited.insert(real) {
+        return 0;
+    }
+
     let mut total = 0;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if let Ok(em) = std::fs::symlink_metadata(&p) {
-                if em.file_type().is_symlink() {
-                    continue;
-                }
-                if em.is_dir() {
-                    total += dir_size(&p);
-                } else {
-                    total += em.len();
-                }
-            }
+            total += dir_size_following(&entry.path(), visited);
         }
     }
     total
@@ -174,5 +200,72 @@ mod tests {
         loaded.remove("demo").unwrap();
         assert!(loaded.list().is_empty());
         assert!(!model_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dir_size_symlinked_file_reports_target_size() {
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("model.gguf");
+        std::fs::write(&real, vec![0u8; 1234]).unwrap();
+
+        let link = tmp.path().join("registered.gguf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert_eq!(dir_size(&link), 1234);
+    }
+
+    /// A Hugging Face cache pull registers a symlink to a snapshot directory, and the
+    /// snapshot's own files are symlinks into the shared `blobs/` store. Measuring that
+    /// path must yield the real weight size, not the directory inode size.
+    #[cfg(unix)]
+    #[test]
+    fn test_dir_size_hf_cache_snapshot_layout() {
+        let tmp = TempDir::new().unwrap();
+
+        let blobs = tmp.path().join("blobs");
+        std::fs::create_dir(&blobs).unwrap();
+        let blob = blobs.join("sha256deadbeef");
+        std::fs::write(&blob, vec![0u8; 2048]).unwrap();
+
+        let snapshot = tmp.path().join("snapshots").join("c0ffee");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::os::unix::fs::symlink(&blob, snapshot.join("model.safetensors")).unwrap();
+        std::fs::write(snapshot.join("config.json"), b"{}").unwrap();
+
+        let registered = tmp.path().join("models").join("qwen").join("c0ffee");
+        std::fs::create_dir_all(registered.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&snapshot, &registered).unwrap();
+
+        // 2048 (blob behind the snapshot's file link) + 2 (config.json)
+        assert_eq!(dir_size(&registered), 2050);
+    }
+
+    /// Symlinks pointing back at an ancestor must terminate rather than loop forever.
+    #[cfg(unix)]
+    #[test]
+    fn test_dir_size_symlink_cycle_terminates() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("weights"), vec![0u8; 10]).unwrap();
+
+        std::os::unix::fs::symlink(&root, root.join("self")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join("up")).unwrap();
+
+        assert_eq!(dir_size(&root), 10);
+    }
+
+    #[test]
+    fn test_dir_size_missing_path_is_zero() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(dir_size(&tmp.path().join("nope")), 0);
+
+        #[cfg(unix)]
+        {
+            let dangling = tmp.path().join("dangling");
+            std::os::unix::fs::symlink(tmp.path().join("gone"), &dangling).unwrap();
+            assert_eq!(dir_size(&dangling), 0);
+        }
     }
 }

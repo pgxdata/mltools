@@ -176,11 +176,21 @@ pub fn build_launch_command(
                 "OLLAMA_HOST".to_string(),
                 format!("127.0.0.1:{internal_port}"),
             );
-            if param_bool(plan, "flash_attention") == Some(true) {
+            if param_bool(plan, "flash_attention") == Some(true)
+                || param_bool(plan, "flash_attn") == Some(true)
+            {
                 env.insert("OLLAMA_FLASH_ATTENTION".to_string(), "1".to_string());
             }
             if let Some(v) = param_str(plan, "kv_cache_type") {
                 env.insert("OLLAMA_KV_CACHE_TYPE".to_string(), v);
+            }
+            if let Some(v) = param_str(plan, "context_size")
+                && v != "auto"
+            {
+                env.insert("OLLAMA_CONTEXT_LENGTH".to_string(), v);
+            }
+            if let Some(v) = param_str(plan, "parallel") {
+                env.insert("OLLAMA_NUM_PARALLEL".to_string(), v);
             }
             args.push("serve".to_string());
 
@@ -199,6 +209,16 @@ pub fn build_launch_command(
                 "--port".to_string(),
                 internal_port.to_string(),
             ]);
+            if let Some(v) = param_str(plan, "kv_bits")
+                && v != "auto"
+            {
+                args.extend(["--kv-bits".to_string(), v]);
+            }
+            if let Some(v) = param_str(plan, "max_tokens")
+                && v != "auto"
+            {
+                args.extend(["--max-tokens".to_string(), v]);
+            }
             LaunchCommand {
                 program: "mlx_lm.server".to_string(),
                 args,
@@ -206,7 +226,14 @@ pub fn build_launch_command(
             }
         }
         RuntimeKind::Transformers => {
-            args.extend(["serve".to_string(), model_str]);
+            args.extend([
+                "serve".to_string(),
+                model_str,
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                internal_port.to_string(),
+            ]);
             LaunchCommand {
                 program: "transformers".to_string(),
                 args,
@@ -309,5 +336,66 @@ mod tests {
         assert!(cmd.args.contains(&"pytorch".to_string()));
         assert!(cmd.args.contains(&"--max_seq_len".to_string()));
         assert!(cmd.args.contains(&"16384".to_string()));
+    }
+
+    #[test]
+    fn test_mlx_lm_and_ollama_command_translation() {
+        let mut mlx_params = BTreeMap::new();
+        mlx_params.insert(
+            "kv_bits".into(),
+            ResolvedParam {
+                value: Value::from(8),
+                source: "test".into(),
+            },
+        );
+        let mlx_plan = ExecutionPlan {
+            model_name: "qwen".into(),
+            profile_id: "apple-m4-max-36g".into(),
+            runtime: RuntimeKind::MlxLm,
+            matched_recipe_id: None,
+            params: mlx_params,
+        };
+        let mlx_cmd = build_launch_command(&mlx_plan, Path::new("/models/qwen"), 18083);
+        assert_eq!(mlx_cmd.program, "mlx_lm.server");
+        assert!(mlx_cmd.args.contains(&"--kv-bits".to_string()));
+        assert!(mlx_cmd.args.contains(&"8".to_string()));
+
+        let mut ollama_params = BTreeMap::new();
+        ollama_params.insert(
+            "context_size".into(),
+            ResolvedParam {
+                value: Value::from(16384),
+                source: "test".into(),
+            },
+        );
+        ollama_params.insert(
+            "flash_attn".into(),
+            ResolvedParam {
+                value: Value::from(true),
+                source: "test".into(),
+            },
+        );
+        let ollama_plan = ExecutionPlan {
+            model_name: "qwen".into(),
+            profile_id: "rtx-4090".into(),
+            runtime: RuntimeKind::Ollama,
+            matched_recipe_id: None,
+            params: ollama_params,
+        };
+        let ollama_cmd = build_launch_command(&ollama_plan, Path::new("/models/qwen"), 18084);
+        assert_eq!(
+            ollama_cmd
+                .env
+                .get("OLLAMA_CONTEXT_LENGTH")
+                .map(String::as_str),
+            Some("16384")
+        );
+        assert_eq!(
+            ollama_cmd
+                .env
+                .get("OLLAMA_FLASH_ATTENTION")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 }

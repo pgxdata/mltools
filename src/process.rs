@@ -147,16 +147,24 @@ pub fn spawn_instance(
     })
 }
 
-/// Stop a running instance by sending SIGTERM (Unix) or killing the process.
+/// Stop a running instance gracefully (SIGTERM on Unix), escalating to SIGKILL if it does not exit in time.
 pub fn stop_instance(inst: &RunningInstance) -> Result<()> {
     if !is_pid_alive(inst.pid) {
         return Ok(());
     }
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .args(["-TERM", &inst.pid.to_string()])
-            .status();
+        let pid_str = inst.pid.to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid_str]).status();
+        for _ in 0..30 {
+            if !is_pid_alive(inst.pid) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if is_pid_alive(inst.pid) {
+            let _ = Command::new("kill").args(["-KILL", &pid_str]).status();
+        }
     }
     #[cfg(not(unix))]
     {
@@ -191,8 +199,13 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = pid;
-        true
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+            })
     }
 }
 

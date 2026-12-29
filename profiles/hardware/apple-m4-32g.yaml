@@ -1,0 +1,48 @@
+apiVersion: mltools/v1
+kind: HardwareProfile
+
+metadata:
+  id: apple-m4-32g
+  name: "Apple M4 (32GB)"
+  tier: unified-32g
+  tags: [apple, apple-silicon, unified-memory, m4]
+
+# Anchored so a base M4 never captures an M4 Pro/Max host. Without the anchors the
+# unanchored pattern would also match "Apple M4 Pro", and a 24GB M4 Pro would then be
+# planned against a 32GB profile — an over-declaration that risks OOM.
+detect:
+  priority: 87
+  gpu:
+    vendor: apple
+    name_regex: "^Apple M4$"
+    min_count: 1
+  memory:
+    unified: true
+    min_total_gb: 32
+
+hardware:
+  architecture: apple-silicon
+  gpu_count: 1
+  memory:
+    type: unified
+    total_gb: 32
+    usable_ratio: 0.70
+    bandwidth_gbps: 120
+  backends: [metal, cpu]
+  precisions: [bf16, fp16, int8, int4]
+  features:
+    flash_attention: true
+
+runtime_preference:
+  gguf: [llama.cpp, ollama]
+  safetensors: [mlx-lm, llama.cpp]
+  mlx: [mlx-lm]
+
+defaults:
+  llama.cpp:
+    gpu_layers: -1
+    flash_attn: true
+    kv_cache_type: q8_0
+  mlx-lm:
+    kv_bits: 8
+    prompt_cache: true

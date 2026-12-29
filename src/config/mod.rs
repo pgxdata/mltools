@@ -43,6 +43,18 @@ const BUILTIN_PROFILES: &[(&str, &str)] = &[
         include_str!("../../profiles/hardware/apple-m4-max-128g.yaml"),
     ),
     (
+        "apple-m4-max-36g",
+        include_str!("../../profiles/hardware/apple-m4-max-36g.yaml"),
+    ),
+    (
+        "apple-m4-pro-48g",
+        include_str!("../../profiles/hardware/apple-m4-pro-48g.yaml"),
+    ),
+    (
+        "apple-m4-32g",
+        include_str!("../../profiles/hardware/apple-m4-32g.yaml"),
+    ),
+    (
         "generic-cpu",
         include_str!("../../profiles/hardware/generic-cpu.yaml"),
     ),
@@ -148,4 +160,44 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regex::Regex;
+
+    /// Every built-in profile must parse, carry a well-formed id, and be registered under
+    /// that same id — a mismatch there would silently register the profile twice or lose it.
+    #[test]
+    fn test_builtin_profiles_are_well_formed() {
+        let id_re = Regex::new(r"^[a-z0-9][a-z0-9-]*$").unwrap();
+        let mut seen: Vec<String> = Vec::new();
+
+        for (key, yaml) in BUILTIN_PROFILES {
+            let p: HardwareProfile = serde_yaml::from_str(yaml)
+                .map_err(|e| MltoolsError::InvalidConfig {
+                    path: format!("builtin:{key}"),
+                    message: e.to_string(),
+                })
+                .unwrap();
+
+            assert!(
+                id_re.is_match(&p.metadata.id),
+                "profile '{key}' has invalid id '{}'",
+                p.metadata.id
+            );
+            assert_eq!(
+                &p.metadata.id, key,
+                "profile registered as '{key}' but declares id '{}'",
+                p.metadata.id
+            );
+            assert!(
+                !seen.contains(&p.metadata.id),
+                "duplicate profile id '{}'",
+                p.metadata.id
+            );
+            seen.push(p.metadata.id.clone());
+        }
+    }
 }

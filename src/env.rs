@@ -87,36 +87,146 @@ impl CachedEnvironment {
 }
 
 fn detect_gpus() -> Vec<DetectedGpu> {
-    // Probe NVIDIA GPUs via nvidia-smi if available.
-    if let Ok(output) = Command::new("nvidia-smi")
+    let nvidia = detect_nvidia_gpus();
+    if !nvidia.is_empty() {
+        return nvidia;
+    }
+    detect_other_gpus()
+}
+
+/// Probe NVIDIA GPUs via `nvidia-smi`.
+fn detect_nvidia_gpus() -> Vec<DetectedGpu> {
+    let Ok(output) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,memory.total",
             "--format=csv,noheader,nounits",
         ])
         .output()
-        && output.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut gpus = Vec::new();
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-            if let Some(name) = parts.first().filter(|s| !s.is_empty()) {
-                let vram_gb = parts
-                    .get(1)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .map(|mb| (mb / 1024.0 * 10.0).round() / 10.0);
-                gpus.push(DetectedGpu {
-                    vendor: "nvidia".to_string(),
-                    name: (*name).to_string(),
-                    vram_gb,
-                });
-            }
-        }
-        if !gpus.is_empty() {
-            return gpus;
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut gpus = Vec::new();
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if let Some(name) = parts.first().filter(|s| !s.is_empty()) {
+            let vram_gb = parts
+                .get(1)
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|mb| (mb / 1024.0 * 10.0).round() / 10.0);
+            gpus.push(DetectedGpu {
+                vendor: "nvidia".to_string(),
+                name: (*name).to_string(),
+                vram_gb,
+            });
         }
     }
+    gpus
+}
+
+/// Apple Silicon exposes no `nvidia-smi` equivalent, so the GPU is read from System
+/// Profiler. Without this, every Mac reported zero GPUs and could never match a
+/// hardware profile, leaving the `mlx-lm` runtime unreachable.
+#[cfg(target_os = "macos")]
+fn detect_other_gpus() -> Vec<DetectedGpu> {
+    let Ok(output) = Command::new("system_profiler")
+        .args(["SPDisplaysDataType", "-json"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_sp_displays_json(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_other_gpus() -> Vec<DetectedGpu> {
     Vec::new()
+}
+
+/// Parse `system_profiler SPDisplaysDataType -json` output into detected GPUs.
+///
+/// Split out from the probe so it can be tested against recorded output. Field names
+/// differ between Apple Silicon (`chipset_model`) and Intel Macs (`sppci_model`), and
+/// the vendor is reported either as an enumerated `spdisplays_vendor` token or not at
+/// all, so both the name and the vendor field are treated as fallbacks for each other.
+pub fn parse_sp_displays_json(json: &str) -> Vec<DetectedGpu> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(entries) = parsed.get("SPDisplaysDataType").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut gpus = Vec::new();
+    for entry in entries {
+        // `vram_gb` stays None: Apple Silicon GPU memory is the unified pool the profile
+        // already describes, so reporting it as discrete VRAM would be misleading.
+        let Some(name) = entry
+            .get("chipset_model")
+            .or_else(|| entry.get("sppci_model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let vendor = entry
+            .get("spdisplays_vendor")
+            .or_else(|| entry.get("vendor"))
+            .and_then(|v| v.as_str())
+            .and_then(vendor_token)
+            .unwrap_or_else(|| infer_gpu_vendor(name));
+
+        gpus.push(DetectedGpu {
+            vendor: vendor.to_string(),
+            name: name.to_string(),
+            vram_gb: None,
+        });
+    }
+    gpus
+}
+
+/// Map System Profiler's enumerated vendor token (`sppci_vendor_amd`, or a bare `AMD`)
+/// onto the vendor string hardware profiles use in `detect.gpu.vendor`.
+fn vendor_token(raw: &str) -> Option<&'static str> {
+    let v = raw.trim().to_ascii_lowercase();
+    let v = v.strip_prefix("sppci_vendor_").unwrap_or(&v);
+    match v {
+        "apple" => Some("apple"),
+        "amd" | "ati" => Some("amd"),
+        "intel" => Some("intel"),
+        "nvidia" => Some("nvidia"),
+        _ => None,
+    }
+}
+
+fn infer_gpu_vendor(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    if n.contains("apple") {
+        "apple"
+    } else if n.contains("nvidia")
+        || n.contains("geforce")
+        || n.contains("quadro")
+        || n.contains("tesla")
+        || n.contains("rtx")
+        || n.contains("gtx")
+    {
+        "nvidia"
+    } else if n.contains("radeon") || n.contains("amd") {
+        "amd"
+    } else if n.contains("intel") || n.contains("iris") {
+        "intel"
+    } else {
+        "unknown"
+    }
 }
 
 fn detect_installed_runtimes() -> BTreeMap<RuntimeKind, InstalledRuntime> {
@@ -181,7 +291,9 @@ fn probe_version(binary: &PathBuf) -> Option<String> {
     }
 }
 
-fn detect_system_memory_gb() -> Option<f64> {
+/// Total host memory in GB, used both to evaluate `detect.memory` rules and to draft
+/// hardware profiles. Returns `None` where it cannot be determined.
+pub fn detect_system_memory_gb() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
         let content = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -210,7 +322,16 @@ fn detect_system_memory_gb() -> Option<f64> {
 
 /// Match detected GPUs and host memory against HardwareProfile `detect` rules by descending priority.
 pub fn match_profile(gpus: &[DetectedGpu], profiles: &BTreeMap<String, HardwareProfile>) -> String {
-    let sys_mem_gb = detect_system_memory_gb();
+    match_profile_with(gpus, profiles, detect_system_memory_gb())
+}
+
+/// Host-memory-injected form of [`match_profile`], so profile selection can be tested
+/// independently of the machine running the tests.
+pub fn match_profile_with(
+    gpus: &[DetectedGpu],
+    profiles: &BTreeMap<String, HardwareProfile>,
+    sys_mem_gb: Option<f64>,
+) -> String {
     let mut candidates: Vec<&HardwareProfile> = profiles.values().collect();
     candidates.sort_by(|a, b| {
         let pa = a.detect.as_ref().map(|d| d.priority).unwrap_or(0);
@@ -251,4 +372,203 @@ pub fn match_profile(gpus: &[DetectedGpu], profiles: &BTreeMap<String, HardwareP
     }
 
     "generic-cpu".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::load_profiles;
+
+    /// Shape of `system_profiler SPDisplaysDataType -json` on Apple Silicon.
+    const APPLE_SILICON: &str = r#"{
+      "SPDisplaysDataType": [
+        {
+          "chipset_model": "Apple M4 Max",
+          "sppci_model": "Apple M4 Max",
+          "metal": { "support": 1, "family": "metal3", "memory": "Unified" }
+        }
+      ]
+    }"#;
+
+    /// Verbatim shape captured from an Intel iMac with a discrete AMD GPU. Note the
+    /// `spdisplays_*` key names and the enumerated vendor token, which differ from the
+    /// Apple Silicon shape above.
+    const INTEL_DGPU: &str = r#"{
+      "SPDisplaysDataType": [
+        {
+          "_name": "kHW_AMDRadeonPro580Item",
+          "spdisplays_metal": "spdisplays_supported",
+          "spdisplays_vendor": "sppci_vendor_amd",
+          "spdisplays_vram": "8 GB",
+          "sppci_bus": "spdisplays_pcie_device",
+          "sppci_device_type": "spdisplays_gpu",
+          "sppci_model": "Radeon Pro 580"
+        }
+      ]
+    }"#;
+
+    #[test]
+    fn test_parse_apple_silicon_displays() {
+        let gpus = parse_sp_displays_json(APPLE_SILICON);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].vendor, "apple");
+        assert_eq!(gpus[0].name, "Apple M4 Max");
+        // Unified memory is not discrete VRAM.
+        assert_eq!(gpus[0].vram_gb, None);
+    }
+
+    #[test]
+    fn test_parse_intel_discrete_gpu() {
+        let gpus = parse_sp_displays_json(INTEL_DGPU);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].vendor, "amd");
+        assert_eq!(gpus[0].name, "Radeon Pro 580");
+    }
+
+    #[test]
+    fn test_parse_displays_nested_entries_are_ignored() {
+        // A GPU entry carries its monitors under spdisplays_ndrvs; those must not be
+        // reported as additional GPUs.
+        let json = r#"{
+          "SPDisplaysDataType": [{
+            "chipset_model": "Apple M4 Max",
+            "spdisplays_ndrvs": [{ "_name": "Studio Display" }, { "_name": "LG Ultrafine" }]
+          }]
+        }"#;
+        let gpus = parse_sp_displays_json(json);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M4 Max");
+    }
+
+    #[test]
+    fn test_vendor_token() {
+        assert_eq!(vendor_token("sppci_vendor_apple"), Some("apple"));
+        assert_eq!(vendor_token("sppci_vendor_amd"), Some("amd"));
+        assert_eq!(vendor_token("AMD"), Some("amd"));
+        assert_eq!(vendor_token("sppci_vendor_unknown"), None);
+        assert_eq!(vendor_token(""), None);
+    }
+
+    #[test]
+    fn test_parse_sp_displays_degenerate_input() {
+        assert!(parse_sp_displays_json("").is_empty());
+        assert!(parse_sp_displays_json("not json").is_empty());
+        assert!(parse_sp_displays_json("{}").is_empty());
+        assert!(parse_sp_displays_json(r#"{"SPDisplaysDataType": []}"#).is_empty());
+        // Entries with no usable model name are skipped rather than reported blank.
+        assert!(parse_sp_displays_json(r#"{"SPDisplaysDataType": [{"metal": {}}]}"#).is_empty());
+        // `sppci_model` is used when `chipset_model` is absent.
+        let gpus =
+            parse_sp_displays_json(r#"{"SPDisplaysDataType": [{"sppci_model": "Apple M3"}]}"#);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M3");
+    }
+
+    #[test]
+    fn test_infer_gpu_vendor() {
+        assert_eq!(infer_gpu_vendor("Apple M4 Max"), "apple");
+        assert_eq!(infer_gpu_vendor("NVIDIA GeForce RTX 4090"), "nvidia");
+        assert_eq!(infer_gpu_vendor("Radeon Pro 5500M"), "amd");
+        assert_eq!(infer_gpu_vendor("Intel Iris Plus Graphics"), "intel");
+        assert_eq!(infer_gpu_vendor("Mystery Accelerator"), "unknown");
+    }
+
+    /// The regression this change fixes: a Mac must be able to select its own profile.
+    #[test]
+    fn test_apple_silicon_host_selects_apple_profile() {
+        let profiles = load_profiles().expect("built-in profiles");
+        let gpus = parse_sp_displays_json(APPLE_SILICON);
+
+        assert_eq!(
+            match_profile_with(&gpus, &profiles, Some(128.0)),
+            "apple-m4-max-128g"
+        );
+        // Below every M4 Max profile's `detect.memory.min_total_gb`, so no profile may
+        // claim it — matching here would over-declare memory.
+        assert_eq!(
+            match_profile_with(&gpus, &profiles, Some(24.0)),
+            "generic-cpu"
+        );
+    }
+
+    #[test]
+    fn test_host_without_gpus_falls_back_to_cpu() {
+        let profiles = load_profiles().expect("built-in profiles");
+        assert_eq!(
+            match_profile_with(&[], &profiles, Some(16.0)),
+            "generic-cpu"
+        );
+    }
+
+    /// A non-Apple GPU must not be captured by the Apple Silicon profile.
+    #[test]
+    fn test_non_apple_gpu_does_not_select_apple_profile() {
+        let profiles = load_profiles().expect("built-in profiles");
+        let gpus = vec![DetectedGpu {
+            vendor: "nvidia".into(),
+            name: "NVIDIA GB10".into(),
+            vram_gb: Some(119.0),
+        }];
+        assert_eq!(
+            match_profile_with(&gpus, &profiles, Some(128.0)),
+            "dgx-spark"
+        );
+    }
+
+    fn apple_gpu(name: &str) -> Vec<DetectedGpu> {
+        vec![DetectedGpu {
+            vendor: "apple".into(),
+            name: name.to_string(),
+            vram_gb: None,
+        }]
+    }
+
+    /// Chip-name patterns must be anchored: an unanchored "Apple M4" also matches
+    /// "Apple M4 Pro", which would plan a 24GB M4 Pro against a 32GB profile and
+    /// over-declare memory.
+    #[test]
+    fn test_apple_m4_family_resolves_to_the_right_profile() {
+        let profiles = load_profiles().expect("built-in profiles");
+
+        let cases: &[(&str, f64, &str)] = &[
+            // Exact match on the shipped configuration.
+            ("Apple M4", 32.0, "apple-m4-32g"),
+            ("Apple M4 Pro", 48.0, "apple-m4-pro-48g"),
+            ("Apple M4 Max", 36.0, "apple-m4-max-36g"),
+            ("Apple M4 Max", 128.0, "apple-m4-max-128g"),
+            // More memory than declared: conservative, so it is safe to reuse a lower tier.
+            ("Apple M4 Pro", 64.0, "apple-m4-pro-48g"),
+            ("Apple M4 Max", 64.0, "apple-m4-max-36g"),
+            // Less memory than any profile declares: must fall back rather than over-declare.
+            ("Apple M4", 16.0, "generic-cpu"),
+            ("Apple M4 Pro", 24.0, "generic-cpu"),
+            ("Apple M4 Max", 24.0, "generic-cpu"),
+            // Chips with no profile yet.
+            ("Apple M3", 64.0, "generic-cpu"),
+            ("Apple M2 Ultra", 192.0, "generic-cpu"),
+        ];
+
+        for (chip, mem_gb, expected) in cases {
+            let got = match_profile_with(&apple_gpu(chip), &profiles, Some(*mem_gb));
+            assert_eq!(
+                got, *expected,
+                "chip '{chip}' @ {mem_gb}GB resolved wrongly"
+            );
+        }
+    }
+
+    /// A host whose GPU is not Apple Silicon must not reach any Apple profile.
+    #[test]
+    fn test_non_apple_gpu_stays_off_apple_profiles() {
+        let profiles = load_profiles().expect("built-in profiles");
+        let gpus = vec![DetectedGpu {
+            vendor: "amd".into(),
+            name: "Radeon Pro 580".into(),
+            vram_gb: None,
+        }];
+        assert_eq!(
+            match_profile_with(&gpus, &profiles, Some(8.0)),
+            "generic-cpu"
+        );
+    }
 }
