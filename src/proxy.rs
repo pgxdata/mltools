@@ -174,6 +174,9 @@ async fn forward_handler(
         }
     };
 
+    // Routing used the mltools alias; the runtime does not know it.
+    let body_bytes = translate_model_name(&state.client, target_port, &body_bytes).await;
+
     let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let target_url = format!("http://127.0.0.1:{target_port}{path_and_query}");
 
@@ -216,6 +219,41 @@ async fn forward_handler(
     }
 }
 
+/// Rewrite a request body so the target runtime sees the name it serves under.
+///
+/// Routing happens on the mltools alias, but the runtime does not know that alias:
+/// mlx-lm looks an unrecognised `model` field up as a Hugging Face repo id and answers
+/// 404. Everything the runtime is happy with passes through byte-for-byte — bodies
+/// without a string `model` field, non-JSON bodies, runtimes that report the name the
+/// caller already sent, and backends that do not answer `/v1/models` at all.
+async fn translate_model_name(client: &Client, target_port: u16, body: &[u8]) -> Vec<u8> {
+    let Some(requested) = extract_model_name(body) else {
+        return body.to_vec();
+    };
+    let Some(served) = crate::chat::discover_served_model(client, target_port).await else {
+        return body.to_vec();
+    };
+    if served == requested {
+        return body.to_vec();
+    }
+    with_model_field(body, &served).unwrap_or_else(|| body.to_vec())
+}
+
+/// Return `body` with its JSON `model` field replaced, or `None` when the body is not a
+/// JSON object carrying a string `model`.
+fn with_model_field(body: &[u8], model: &str) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = value.as_object_mut()?;
+    if !obj.get("model")?.is_string() {
+        return None;
+    }
+    obj.insert(
+        "model".to_string(),
+        serde_json::Value::String(model.to_string()),
+    );
+    serde_json::to_vec(&value).ok()
+}
+
 fn is_hop_by_hop_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -247,6 +285,31 @@ mod tests {
         let body = br#"{"model": "qwen7b", "messages": []}"#;
         assert_eq!(extract_model_name(body).as_deref(), Some("qwen7b"));
         assert_eq!(extract_model_name(b"{}"), None);
+    }
+
+    /// Rewriting must not disturb anything else in the body: streaming, sampling
+    /// parameters and multimodal content all ride along untouched.
+    #[test]
+    fn test_with_model_field_preserves_the_rest_of_the_body() {
+        let body = br#"{"model":"gemma-4-e2b-it","messages":[{"role":"user","content":"Hi"}],"stream":true,"temperature":0.7}"#;
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&with_model_field(body, "/models/gemma").unwrap()).unwrap();
+
+        assert_eq!(rewritten["model"], "/models/gemma");
+        assert_eq!(rewritten["stream"], true);
+        assert_eq!(rewritten["temperature"], 0.7);
+        assert_eq!(rewritten["messages"][0]["content"], "Hi");
+    }
+
+    /// A body the proxy cannot safely edit is forwarded as-is rather than mangled.
+    #[test]
+    fn test_with_model_field_leaves_uneditbable_bodies_alone() {
+        assert_eq!(with_model_field(b"{}", "/m"), None);
+        assert_eq!(with_model_field(b"", "/m"), None);
+        assert_eq!(with_model_field(b"not json", "/m"), None);
+        assert_eq!(with_model_field(br#"{"model": 7}"#, "/m"), None);
+        // A non-object JSON body has no `model` field to replace.
+        assert_eq!(with_model_field(b"[1,2,3]", "/m"), None);
     }
 
     #[tokio::test]
