@@ -12,11 +12,28 @@ pub struct LaunchCommand {
     pub env: BTreeMap<String, String>,
 }
 
+/// The executable to launch, preferring the absolute path the environment probe recorded
+/// for this runtime.
+///
+/// A bare name is resolved through `$PATH`, which misses runtimes installed into a
+/// virtualenv or any other non-standard prefix: `mltools env show` can list
+/// `mlx_lm.server` at an absolute path that a later shell — and so a later
+/// `mltools run` — cannot find.
+fn executable(binary: Option<&Path>, fallback: &str) -> String {
+    binary
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 /// Build the runtime-specific CLI command and environment variables from an `ExecutionPlan`.
+///
+/// `installed_binary` is the absolute path of the runtime this plan selected, as recorded
+/// by the cached environment; `None` falls back to resolving the name through `$PATH`.
 pub fn build_launch_command(
     plan: &ExecutionPlan,
     model_path: &Path,
     internal_port: u16,
+    installed_binary: Option<&Path>,
 ) -> LaunchCommand {
     let model_str = model_path.to_string_lossy().to_string();
     let mut args = Vec::new();
@@ -57,7 +74,7 @@ pub fn build_launch_command(
             }
 
             LaunchCommand {
-                program: "llama-server".to_string(),
+                program: executable(installed_binary, "llama-server"),
                 args,
                 env,
             }
@@ -93,7 +110,7 @@ pub fn build_launch_command(
             }
 
             LaunchCommand {
-                program: "vllm".to_string(),
+                program: executable(installed_binary, "vllm"),
                 args,
                 env,
             }
@@ -133,7 +150,7 @@ pub fn build_launch_command(
             }
 
             LaunchCommand {
-                program: "python3".to_string(),
+                program: executable(installed_binary, "python3"),
                 args,
                 env,
             }
@@ -168,7 +185,7 @@ pub fn build_launch_command(
             }
 
             LaunchCommand {
-                program: "trtllm-serve".to_string(),
+                program: executable(installed_binary, "trtllm-serve"),
                 args,
                 env,
             }
@@ -197,7 +214,7 @@ pub fn build_launch_command(
             args.push("serve".to_string());
 
             LaunchCommand {
-                program: "ollama".to_string(),
+                program: executable(installed_binary, "ollama"),
                 args,
                 env,
             }
@@ -222,7 +239,7 @@ pub fn build_launch_command(
                 args.extend(["--max-tokens".to_string(), v]);
             }
             LaunchCommand {
-                program: "mlx_lm.server".to_string(),
+                program: executable(installed_binary, "mlx_lm.server"),
                 args,
                 env,
             }
@@ -237,7 +254,7 @@ pub fn build_launch_command(
                 internal_port.to_string(),
             ]);
             LaunchCommand {
-                program: "transformers".to_string(),
+                program: executable(installed_binary, "transformers"),
                 args,
                 env,
             }
@@ -297,7 +314,7 @@ mod tests {
             params,
         };
 
-        let cmd = build_launch_command(&plan, Path::new("/models/qwen.gguf"), 18081);
+        let cmd = build_launch_command(&plan, Path::new("/models/qwen.gguf"), 18081, None);
         assert_eq!(cmd.program, "llama-server");
         assert!(cmd.args.contains(&"-ngl".to_string()));
         assert!(cmd.args.contains(&"-1".to_string()));
@@ -332,7 +349,7 @@ mod tests {
             params,
         };
 
-        let cmd = build_launch_command(&plan, Path::new("/models/llama8b"), 18082);
+        let cmd = build_launch_command(&plan, Path::new("/models/llama8b"), 18082, None);
         assert_eq!(cmd.program, "trtllm-serve");
         assert!(cmd.args.contains(&"--backend".to_string()));
         assert!(cmd.args.contains(&"pytorch".to_string()));
@@ -357,7 +374,7 @@ mod tests {
             matched_recipe_id: None,
             params: mlx_params,
         };
-        let mlx_cmd = build_launch_command(&mlx_plan, Path::new("/models/qwen"), 18083);
+        let mlx_cmd = build_launch_command(&mlx_plan, Path::new("/models/qwen"), 18083, None);
         assert_eq!(mlx_cmd.program, "mlx_lm.server");
         assert!(mlx_cmd.args.contains(&"--kv-bits".to_string()));
         assert!(mlx_cmd.args.contains(&"8".to_string()));
@@ -384,7 +401,7 @@ mod tests {
             matched_recipe_id: None,
             params: ollama_params,
         };
-        let ollama_cmd = build_launch_command(&ollama_plan, Path::new("/models/qwen"), 18084);
+        let ollama_cmd = build_launch_command(&ollama_plan, Path::new("/models/qwen"), 18084, None);
         assert_eq!(
             ollama_cmd
                 .env
@@ -399,5 +416,33 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+    }
+
+    /// A runtime installed into a virtualenv is not on `$PATH`. `mltools env show` can
+    /// list it at an absolute path, and launching must use that path rather than the
+    /// bare name.
+    #[test]
+    fn test_launch_uses_recorded_binary_path() {
+        let params = BTreeMap::new();
+        let plan = ExecutionPlan {
+            model_name: "gemma".into(),
+            profile_id: "apple-m4-32g".into(),
+            runtime: RuntimeKind::MlxLm,
+            matched_recipe_id: None,
+            params,
+        };
+
+        let bare = build_launch_command(&plan, Path::new("/models/gemma"), 18085, None);
+        assert_eq!(bare.program, "mlx_lm.server");
+
+        let detected = build_launch_command(
+            &plan,
+            Path::new("/models/gemma"),
+            18085,
+            Some(Path::new("/venvs/ml/bin/mlx_lm.server")),
+        );
+        assert_eq!(detected.program, "/venvs/ml/bin/mlx_lm.server");
+        // Only the executable changes; the arguments stay the runtime's own.
+        assert_eq!(detected.args, bare.args);
     }
 }

@@ -21,18 +21,53 @@ pub fn parse_sse_delta(line: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Read back the model name a running runtime actually serves.
+///
+/// The alias `mltools` gave an instance is not always a name the runtime recognises.
+/// mlx-lm looks an unrecognised `model` field up as a Hugging Face repo id and answers
+/// 404, so the alias alone cannot be assumed. Every supported runtime lists its loaded
+/// model on `/v1/models`; ask rather than guess.
+pub async fn discover_served_model(client: &Client, port: u16) -> Option<String> {
+    let body: Value = client
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+
+    parse_served_model(&body)
+}
+
+/// Pull the served model name out of a `/v1/models` body.
+///
+/// llama.cpp answers with `models[].name`, mlx-lm and the OpenAI shape with `data[].id`.
+fn parse_served_model(body: &Value) -> Option<String> {
+    body.pointer("/data/0/id")
+        .or_else(|| body.pointer("/models/0/name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
 /// Stream a chat completion turn to stdout (with Thinking spinner + TTFT/tok/s on stderr).
+///
+/// `served_model` is the name the runtime itself reports; `stream_chat_turn` sends it
+/// verbatim, so it must come from [`discover_served_model`] rather than the mltools alias.
 pub async fn stream_chat_turn(
     client: &Client,
     port: u16,
-    model_name: &str,
+    served_model: &str,
     messages: &[Value],
     color: bool,
     json_mode: bool,
 ) -> Result<String> {
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let payload = json!({
-        "model": model_name,
+        "model": served_model,
         "messages": messages,
         "stream": !json_mode,
     });
@@ -110,10 +145,14 @@ pub async fn stream_chat_turn(
 }
 
 /// Interactive REPL chat session (`mltools run <model>` without `-d` or prompt).
+///
+/// `label` is what the banner shows — the alias the caller typed — while `served_model`
+/// is what the runtime reports on `/v1/models` and what each request must name.
 pub async fn run_interactive_chat(
     client: &Client,
     port: u16,
-    model_name: &str,
+    label: &str,
+    served_model: &str,
     color: bool,
 ) -> Result<()> {
     use tokio::io::AsyncBufReadExt;
@@ -121,12 +160,12 @@ pub async fn run_interactive_chat(
     if color {
         eprintln!(
             "{}",
-            format!("Interactive chat with '{model_name}' (type `/exit` or Ctrl+D to quit)")
+            format!("Interactive chat with '{label}' (type `/exit` or Ctrl+D to quit)")
                 .cyan()
                 .bold()
         );
     } else {
-        eprintln!("Interactive chat with '{model_name}' (type `/exit` or Ctrl+D to quit)");
+        eprintln!("Interactive chat with '{label}' (type `/exit` or Ctrl+D to quit)");
     }
 
     let mut messages: Vec<Value> = Vec::new();
@@ -155,7 +194,7 @@ pub async fn run_interactive_chat(
         }
 
         messages.push(json!({"role": "user", "content": trimmed}));
-        let reply = stream_chat_turn(client, port, model_name, &messages, color, false).await?;
+        let reply = stream_chat_turn(client, port, served_model, &messages, color, false).await?;
         messages.push(json!({"role": "assistant", "content": reply}));
     }
 
@@ -172,5 +211,26 @@ mod tests {
         assert_eq!(parse_sse_delta(line).as_deref(), Some("Hello"));
         assert_eq!(parse_sse_delta("data: [DONE]"), None);
         assert_eq!(parse_sse_delta(""), None);
+    }
+
+    /// llama.cpp reports `models[].name`; mlx-lm and the OpenAI shape report `data[].id`.
+    #[test]
+    fn test_parse_served_model_accepts_both_shapes() {
+        let openai = json!({"object": "list", "data": [{"id": "/models/qwen.gguf"}]});
+        assert_eq!(
+            parse_served_model(&openai).as_deref(),
+            Some("/models/qwen.gguf")
+        );
+
+        let llama = json!({"models": [{"name": "/models/qwen.gguf"}]});
+        assert_eq!(
+            parse_served_model(&llama).as_deref(),
+            Some("/models/qwen.gguf")
+        );
+
+        // Nothing to name: the caller falls back to the alias rather than sending "".
+        assert_eq!(parse_served_model(&json!({"data": []})), None);
+        assert_eq!(parse_served_model(&json!({})), None);
+        assert_eq!(parse_served_model(&json!({"data": [{"id": ""}]})), None);
     }
 }

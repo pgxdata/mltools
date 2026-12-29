@@ -68,7 +68,7 @@ pub fn handle_show(
     opts: OutputOpts,
 ) -> Result<()> {
     let reg = ModelRegistry::load()?;
-    let Some(meta) = reg.get(&model) else {
+    let Some(meta) = reg.get_flexible(&model) else {
         bail!("Model '{model}' not found. Run `mltools ls` to list registered models.");
     };
     let profiles = load_profiles()?;
@@ -82,7 +82,7 @@ pub fn handle_show(
 
     let matched_recipe = find_matching_recipe(meta, &recipes);
     let plan = resolve_plan(meta, hw_profile, matched_recipe, None, &ParamMap::new());
-    let launch = build_launch_command(&plan, &meta.local_path, 18080);
+    let launch = build_launch_command(&plan, &meta.local_path, 18080, env.binary_for(plan.runtime));
 
     if opts.json {
         println!(
@@ -145,7 +145,7 @@ pub fn handle_show(
 
 pub fn handle_rm(name: String, opts: OutputOpts) -> Result<()> {
     let mut reg = ModelRegistry::load()?;
-    let removed = reg.remove(&name)?;
+    let removed = reg.remove_flexible(&name)?;
     reg.save()?;
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&removed)?);

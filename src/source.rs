@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
 use crate::config::model::{ModelFormat, ModelMetadata, ModelSource};
-use crate::metadata::extract_metadata;
-use crate::registry::ModelRegistry;
+use crate::metadata::{
+    detect_format, extract_metadata, is_auxiliary_weight, is_model_shard, is_weight_file,
+    resolve_model_path,
+};
+use crate::registry::{ModelRegistry, dir_size};
 
 /// Parsed user source input for `mltools pull <source>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +42,27 @@ pub fn parse_source(input: &str) -> ParsedSource {
     if input.starts_with("http://") || input.starts_with("https://") {
         return ParsedSource::Url(input.to_string());
     }
+    if looks_like_hf_repo_id(input) {
+        return ParsedSource::HuggingFace {
+            repo_id: input.to_string(),
+            file: None,
+        };
+    }
     ParsedSource::Local(PathBuf::from(input))
+}
+
+/// A bare `org/name` is the common way to refer to a Hugging Face repo, with no `hf://`
+/// scheme in front of it. Treat it as one only when it is not also a path on disk and
+/// carries no weight-file extension, so relative paths like `weights/my-model` and
+/// `./qwen4.gguf` keep resolving as local paths.
+fn looks_like_hf_repo_id(input: &str) -> bool {
+    let mut parts = input.split('/');
+    let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let usable = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains('\\');
+
+    usable(first) && usable(second) && !Path::new(input).exists() && !is_weight_file(input)
 }
 
 /// Validate a user-supplied name (alias, profile ID, instance name) to prevent path traversal.
@@ -237,7 +260,12 @@ pub async fn pull_model(
         }
     };
 
-    let extracted = extract_metadata(&local_path, source_str)?;
+    // A Hugging Face cache hit links the whole snapshot directory, and a local pull may
+    // be given a directory too. Narrow a GGUF directory to its weight file so metadata
+    // is read from the weights themselves and llama.cpp gets a path it can load.
+    let local_path = resolve_model_path(&local_path, detect_format(&local_path))?;
+
+    let extracted = extract_metadata(&local_path, &metadata_name_hint(&local_path, source_str))?;
     if extracted.unsafe_pickle_warning {
         eprintln!(
             "WARNING: '{}' uses legacy PyTorch pickle format (.bin/.pt), which can execute arbitrary code when loaded. Prefer GGUF or Safetensors.",
@@ -268,6 +296,58 @@ pub async fn pull_model(
     reg.save()?;
 
     Ok(meta)
+}
+
+/// Re-index a registered model whose recorded metadata no longer matches the disk.
+///
+/// Two things go stale in practice:
+///
+///  * `local_path` still pointing at a whole snapshot directory, registered before
+///    directory resolution existed. Such an entry carries no architecture, layer count
+///    or quantization, and runtimes that load one weight file fail on it outright.
+///  * `size_bytes` captured while a Hugging Face download was still in flight. That
+///    understates the model by orders of magnitude, and memory planning reads it.
+///
+/// Returns the metadata unchanged when there is nothing to correct.
+pub fn reindex_model(meta: &ModelMetadata) -> Result<ModelMetadata> {
+    if !meta.local_path.is_dir() {
+        return Ok(meta.clone());
+    }
+    let file = resolve_model_path(&meta.local_path, Some(meta.format))?;
+
+    // Re-measuring is one directory walk over a handful of entries, and it is the only
+    // way to notice a size recorded mid-download.
+    let on_disk = dir_size(&file);
+    if file == meta.local_path && on_disk == meta.size_bytes {
+        return Ok(meta.clone());
+    }
+
+    let extracted = extract_metadata(&file, &metadata_name_hint(&file, &meta.name))?;
+
+    let mut updated = meta.clone();
+    updated.local_path = file;
+    updated.size_bytes = on_disk;
+    updated.format = extracted.format.unwrap_or(updated.format);
+    updated.architecture = extracted.architecture.or(updated.architecture);
+    updated.model_family = extracted.model_family.or(updated.model_family);
+    updated.params_b = extracted.params_b.or(updated.params_b);
+    updated.num_layers = extracted.num_layers.or(updated.num_layers);
+    updated.max_context_size = extracted.max_context_size.or(updated.max_context_size);
+    updated.quantization = extracted.quantization.or(updated.quantization);
+    Ok(updated)
+}
+
+/// Best string to infer parameter count and quantization from: the weight file's own
+/// name when we have one (`Qwen3.5-4B-Q4_K_M.gguf` names both), else the caller's hint.
+fn metadata_name_hint(path: &Path, fallback: &str) -> String {
+    if path.is_file() {
+        return path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| fallback.to_string());
+    }
+    fallback.to_string()
 }
 
 async fn download_file(
@@ -453,6 +533,32 @@ async fn download_hf_repo(
         bail!("No downloadable model files found in hf://{repo_id}");
     }
 
+    // Repos that ship several quantizations hold one weight file per quant. Downloading
+    // all of them is never what a caller who named the repo meant, and it can be tens of
+    // gigabytes, so stop and ask for the file instead. Shards of one split model are the
+    // exception: those really do belong together.
+    let weights: Vec<&String> = files
+        .iter()
+        .filter(|f| is_weight_file(f))
+        .filter(|f| {
+            !is_auxiliary_weight(
+                Path::new(f)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(""),
+            )
+        })
+        .collect();
+    if weights.len() > 1 && !weights.iter().all(|f| is_model_shard(f)) {
+        let mut list: Vec<String> = weights.iter().map(|f| format!("'{f}'")).collect();
+        list.sort();
+        bail!(
+            "Hugging Face repo '{repo_id}' holds {} model files: {}. Pull the one you want: `mltools pull hf://{repo_id}/<file>`.",
+            weights.len(),
+            list.join(", ")
+        );
+    }
+
     std::fs::create_dir_all(dest_dir)?;
     for file_path in files {
         let target = safe_join(dest_dir, &file_path)?;
@@ -578,6 +684,53 @@ mod tests {
         assert_eq!(
             parse_source("/tmp/local.gguf"),
             ParsedSource::Local(PathBuf::from("/tmp/local.gguf"))
+        );
+    }
+
+    /// `mltools run unsloth/Qwen3.5-4B-GGUF` is how people actually type a model name;
+    /// without the bare-repo form it resolves as a local path and fails.
+    #[test]
+    fn test_parse_source_bare_hf_repo_id() {
+        assert_eq!(
+            parse_source("unsloth/Qwen3.5-4B-GGUF"),
+            ParsedSource::HuggingFace {
+                repo_id: "unsloth/Qwen3.5-4B-GGUF".into(),
+                file: None,
+            }
+        );
+        assert_eq!(
+            parse_source("meta-llama/Llama-3.1-8B-Instruct"),
+            ParsedSource::HuggingFace {
+                repo_id: "meta-llama/Llama-3.1-8B-Instruct".into(),
+                file: None,
+            }
+        );
+    }
+
+    /// The bare form must not steal relative paths: anything on disk, and anything that
+    /// names a weight file, stays local.
+    #[test]
+    fn test_parse_source_keeps_local_paths_local() {
+        let tmp = TempDir::new().unwrap();
+        let existing = tmp.path().join("weights");
+        std::fs::create_dir(&existing).unwrap();
+
+        // An existing directory with an `org/name` shape is a local path.
+        assert_eq!(
+            parse_source(existing.to_str().unwrap()),
+            ParsedSource::Local(existing.clone())
+        );
+
+        // A weight file extension marks a local path even when it is not on disk yet.
+        assert_eq!(
+            parse_source("weights/qwen4.gguf"),
+            ParsedSource::Local(PathBuf::from("weights/qwen4.gguf"))
+        );
+
+        // Deeper paths and dot-relative paths are never repo ids.
+        assert_eq!(
+            parse_source("./a/b/c"),
+            ParsedSource::Local(PathBuf::from("./a/b/c"))
         );
     }
 

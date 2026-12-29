@@ -25,7 +25,7 @@ impl fmt::Display for ModelFormat {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ModelSource {
     HuggingFace {
@@ -58,7 +58,7 @@ impl fmt::Display for ModelSource {
 }
 
 /// Auto-extracted and stored model metadata (Layer 2).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelMetadata {
     pub name: String,
     pub format: ModelFormat,

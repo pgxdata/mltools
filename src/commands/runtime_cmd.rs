@@ -9,7 +9,7 @@ use mltools::process::{InstanceStore, allocate_internal_port, spawn_instance, st
 use mltools::proxy::run_proxy_server;
 use mltools::registry::ModelRegistry;
 use mltools::runtime::build_launch_command;
-use mltools::source::pull_model;
+use mltools::source::{pull_model, reindex_model};
 use mltools::ui;
 
 use super::{OutputOpts, format_bytes};
@@ -33,9 +33,27 @@ pub async fn handle_run(args: RunArgs, opts: OutputOpts) -> Result<()> {
 
     // Step 1: Model resolution / pull
     let t_model = std::time::Instant::now();
-    let reg = ModelRegistry::load()?;
-    let (meta, origin_tag) = if let Some(m) = reg.get(&args.model) {
-        (m.clone(), "registry")
+    let mut reg = ModelRegistry::load()?;
+    let (meta, origin_tag) = if let Some(found) = reg.get_flexible(&args.model).cloned() {
+        // An entry may still point at a whole snapshot directory, registered before
+        // directory resolution existed. Narrow it to the weight file so the plan sees
+        // the real size and the runtime gets a path it can load.
+        match reindex_model(&found) {
+            Ok(corrected) if corrected != found => {
+                reg.upsert(corrected.clone());
+                if show_timeline && let Err(e) = reg.save() {
+                    eprintln!("│    warning: could not persist re-indexed model: {e}");
+                }
+                (corrected, "registry · re-indexed")
+            }
+            Ok(unchanged) => (unchanged, "registry"),
+            Err(e) => {
+                if show_timeline {
+                    eprintln!("│    warning: could not re-index '{}': {e}", found.name);
+                }
+                (found, "registry")
+            }
+        }
     } else {
         let pulled = pull_model(&args.model, args.name.as_deref(), false, live_ui).await?;
         let tag = match &pulled.source {
@@ -128,7 +146,7 @@ pub async fn handle_run(args: RunArgs, opts: OutputOpts) -> Result<()> {
             (None, _) => format!("{}-{}", meta.name, i + 1),
         };
 
-        let cmd = build_launch_command(&plan, &meta.local_path, port);
+        let cmd = build_launch_command(&plan, &meta.local_path, port, env.binary_for(plan.runtime));
         let inst = spawn_instance(
             inst_name.clone(),
             meta.name.clone(),
@@ -220,6 +238,12 @@ pub async fn handle_run(args: RunArgs, opts: OutputOpts) -> Result<()> {
             ui::print_timeline_end(live_ui);
         }
 
+        // Requests must name the model the way the runtime itself names it; the mltools
+        // alias is not one mlx-lm recognises and would be looked up as a repo id.
+        let served_model = mltools::chat::discover_served_model(&client, first.internal_port)
+            .await
+            .unwrap_or_else(|| first.model_name.clone());
+
         let chat_res: Result<()> = tokio::select! {
             _ = tokio::signal::ctrl_c() => Ok(()),
             res = async {
@@ -231,7 +255,7 @@ pub async fn handle_run(args: RunArgs, opts: OutputOpts) -> Result<()> {
                     mltools::chat::stream_chat_turn(
                         &client,
                         first.internal_port,
-                        &first.model_name,
+                        &served_model,
                         &messages,
                         live_ui,
                         opts.json,
@@ -242,6 +266,7 @@ pub async fn handle_run(args: RunArgs, opts: OutputOpts) -> Result<()> {
                         &client,
                         first.internal_port,
                         &first.model_name,
+                        &served_model,
                         live_ui,
                     )
                     .await?;

@@ -58,6 +58,37 @@ impl ModelRegistry {
         self.models.get(name)
     }
 
+    /// Find a registered model by any name the caller is likely to have at hand: the
+    /// exact alias, or the Hugging Face repo id recorded in its source — with or without
+    /// the `org/` prefix, and regardless of casing.
+    ///
+    /// `mltools run unsloth/Qwen3.5-4B-GGUF` should find the model registered as
+    /// `qwen3.5-4b-gguf`. The alias is derived from the repo id at pull time, but the
+    /// casing and the `org/` prefix are not something a caller should have to remember.
+    pub fn get_flexible(&self, name: &str) -> Option<&ModelMetadata> {
+        if let Some(m) = self.models.get(name) {
+            return Some(m);
+        }
+        self.models.values().find(|m| {
+            m.name.eq_ignore_ascii_case(name)
+                || matches!(
+                    &m.source,
+                    ModelSource::HuggingFace { repo_id, .. }
+                        if repo_id.eq_ignore_ascii_case(name)
+                            || repo_id.rsplit('/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
+                )
+        })
+    }
+
+    /// Remove by any name [`get_flexible`] accepts.
+    pub fn remove_flexible(&mut self, name: &str) -> Result<ModelMetadata> {
+        let key = self
+            .get_flexible(name)
+            .map(|m| m.name.clone())
+            .ok_or_else(|| MltoolsError::ModelNotFound(name.to_string()))?;
+        self.remove(&key)
+    }
+
     pub fn list(&self) -> Vec<&ModelMetadata> {
         self.models.values().collect()
     }
@@ -164,6 +195,47 @@ mod tests {
     use crate::config::model::ModelFormat;
     use chrono::Utc;
     use tempfile::TempDir;
+
+    /// Every name a caller has at hand for the same model must resolve to one entry.
+    #[test]
+    fn test_get_flexible_matches_alias_and_repo_id() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = ModelRegistry::default();
+        reg.upsert(ModelMetadata {
+            name: "qwen3.5-4b-gguf".into(),
+            format: ModelFormat::Gguf,
+            source: ModelSource::HuggingFace {
+                repo_id: "unsloth/Qwen3.5-4B-GGUF".into(),
+                file: None,
+                revision: Some("hf-cache".into()),
+            },
+            local_path: tmp.path().join("Qwen3.5-4B-Q4_K_M.gguf"),
+            size_bytes: 10,
+            architecture: None,
+            model_family: None,
+            params_b: None,
+            num_layers: None,
+            max_context_size: None,
+            quantization: None,
+            sha256: None,
+            registered_at: Utc::now(),
+            last_used_at: None,
+        });
+
+        for name in [
+            "qwen3.5-4b-gguf",
+            "unsloth/Qwen3.5-4B-GGUF",
+            "Qwen3.5-4B-GGUF",
+            "unsloth/qwen3.5-4b-gguf",
+        ] {
+            assert_eq!(
+                reg.get_flexible(name).map(|m| m.name.as_str()),
+                Some("qwen3.5-4b-gguf"),
+                "failed to resolve '{name}'"
+            );
+        }
+        assert!(reg.get_flexible("someone/other-model").is_none());
+    }
 
     #[test]
     fn test_registry_upsert_save_load_remove() {

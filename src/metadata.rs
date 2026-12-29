@@ -1,11 +1,15 @@
+use anyhow::bail;
 use regex::Regex;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::model::ModelFormat;
 use crate::error::Result;
 use crate::registry::dir_size;
+
+/// Extensions that can hold model weights, most preferred first.
+const WEIGHT_EXTENSIONS: &[&str] = &["safetensors", "gguf"];
 
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedMetadata {
@@ -70,6 +74,100 @@ pub fn detect_format(path: &Path) -> Option<ModelFormat> {
     }
 
     None
+}
+
+/// True when `name` names a file that can hold model weights.
+pub fn is_weight_file(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| WEIGHT_EXTENSIONS.contains(&e.to_lowercase().as_str()))
+}
+
+/// True for files that sit beside a model's weights but are not the weights themselves:
+/// multimodal projectors, LoRA/adapter deltas, and dotfiles.
+pub fn is_auxiliary_weight(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with('.')
+        || lower.starts_with("mmproj")
+        || lower.contains("projector")
+        || lower.contains("adapter")
+        || lower.contains("lora")
+}
+
+/// True for the numbered shards of one split model, e.g. `model-00001-of-00004.safetensors`.
+pub fn is_model_shard(name: &str) -> bool {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    match stem.rsplit_once("-of-") {
+        Some((left, right)) => {
+            left.chars().last().is_some_and(|c| c.is_ascii_digit())
+                && !right.is_empty()
+                && right.chars().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Resolve the path a runtime should be handed for a GGUF model directory.
+///
+/// A registered `local_path` may be a directory: a Hugging Face cache pull links the
+/// whole snapshot, which holds every file in the repo — including the multimodal
+/// projector, and for repos shipping several quantizations every one of them. Runtimes
+/// such as llama.cpp load a single weight file, so pick it out here.
+///
+/// Directories of any other format are returned unchanged. vLLM, mlx-lm and SGLang load
+/// a whole Hugging Face model directory and need the `config.json` beside the weights,
+/// so handing them one weight file would break them.
+pub fn resolve_model_path(path: &Path, format: Option<ModelFormat>) -> anyhow::Result<PathBuf> {
+    if !path.is_dir() || format != Some(ModelFormat::Gguf) {
+        return Ok(path.to_path_buf());
+    }
+
+    let mut candidates = Vec::new();
+    collect_gguf_files(path, &mut candidates);
+    candidates.retain(|name| !is_auxiliary_weight(name));
+    candidates.sort();
+
+    match candidates.len() {
+        0 => bail!(
+            "Directory '{}' holds no .gguf weights — it may be incomplete.",
+            path.display()
+        ),
+        1 => Ok(path.join(&candidates[0])),
+        n => bail!(
+            "Directory '{}' holds {n} GGUF files ({}). Pull the one you want: `mltools pull hf://<org>/<repo>/<file>`.",
+            path.display(),
+            candidates
+                .iter()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Recursively gather the name of every `.gguf` file under `dir`.
+fn collect_gguf_files(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_gguf_files(&entry.path(), out);
+        } else if name.to_lowercase().ends_with(".gguf") {
+            out.push(name);
+        }
+    }
 }
 
 /// Extract model metadata from a GGUF file, Safetensors directory/file, or filename hints.
@@ -331,5 +429,81 @@ mod tests {
         assert_eq!(meta.num_layers, Some(32));
         assert_eq!(meta.max_context_size, Some(131072));
         assert_eq!(meta.params_b, Some(8.0));
+    }
+
+    #[test]
+    fn test_is_model_shard() {
+        assert!(is_model_shard("model-00001-of-00004.safetensors"));
+        assert!(is_model_shard("consolidated-12-of-40.safetensors"));
+        assert!(!is_model_shard("model.safetensors"));
+        assert!(!is_model_shard("Qwen3.5-4B-Q4_K_M.gguf"));
+        // A trailing "-of-" with no shard number is not a shard.
+        assert!(!is_model_shard("model-of-.safetensors"));
+    }
+
+    /// A Hugging Face cache pull links the whole snapshot, which holds the weights plus
+    /// the multimodal projector. llama.cpp needs one file, so the projector is skipped.
+    #[test]
+    fn test_resolve_model_path_skips_projector() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("Qwen3.5-4B-Q4_K_M.gguf"), b"GGUF").unwrap();
+        std::fs::write(tmp.path().join("mmproj-F16.gguf"), b"GGUF").unwrap();
+        std::fs::write(tmp.path().join("README.md"), b"docs").unwrap();
+
+        assert_eq!(
+            resolve_model_path(tmp.path(), Some(ModelFormat::Gguf)).unwrap(),
+            tmp.path().join("Qwen3.5-4B-Q4_K_M.gguf")
+        );
+    }
+
+    #[test]
+    fn test_resolve_model_path_passes_files_through() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("model.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        assert_eq!(
+            resolve_model_path(&file, Some(ModelFormat::Gguf)).unwrap(),
+            file
+        );
+    }
+
+    /// Several quantizations in one repo are genuinely ambiguous; guessing would silently
+    /// run a different model than the caller asked for.
+    #[test]
+    fn test_resolve_model_path_rejects_ambiguous_quants() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("Q4_K_M.gguf"), b"GGUF").unwrap();
+        std::fs::write(tmp.path().join("Q8_0.gguf"), b"GGUF").unwrap();
+
+        let err = resolve_model_path(tmp.path(), Some(ModelFormat::Gguf))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 GGUF files"), "{err}");
+        assert!(err.contains("'Q4_K_M.gguf'"), "{err}");
+        assert!(err.contains("'Q8_0.gguf'"), "{err}");
+    }
+
+    /// vLLM, mlx-lm and SGLang load a whole Hugging Face model directory and need the
+    /// `config.json` beside the weights, so only GGUF directories are ever narrowed.
+    #[test]
+    fn test_resolve_model_path_leaves_safetensors_dirs_alone() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("model.safetensors"), b"w").unwrap();
+        std::fs::write(tmp.path().join("config.json"), b"{}").unwrap();
+
+        assert_eq!(
+            resolve_model_path(tmp.path(), Some(ModelFormat::Safetensors)).unwrap(),
+            tmp.path().to_path_buf()
+        );
+    }
+
+    #[test]
+    fn test_resolve_model_path_without_gguf_fails() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("mmproj-F16.gguf"), b"GGUF").unwrap();
+        let err = resolve_model_path(tmp.path(), Some(ModelFormat::Gguf))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no .gguf weights"), "{err}");
     }
 }

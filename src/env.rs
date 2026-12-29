@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::mltools_home;
@@ -73,6 +73,17 @@ impl CachedEnvironment {
 
         env.save()?;
         Ok(env)
+    }
+
+    /// Absolute path of the binary the environment probe found for a runtime.
+    ///
+    /// Runtime adapters launch by absolute path when this is available rather than
+    /// resolving the name through `$PATH`, which does not see virtualenvs and other
+    /// non-standard prefixes.
+    pub fn binary_for(&self, kind: RuntimeKind) -> Option<&Path> {
+        self.installed_runtimes
+            .get(&kind)
+            .map(|r| r.binary_path.as_path())
     }
 
     /// Persist this environment snapshot to `~/.mltools/env.json`.
