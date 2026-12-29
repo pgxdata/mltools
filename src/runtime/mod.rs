@@ -38,8 +38,10 @@ pub fn build_launch_command(
             {
                 args.extend(["-c".to_string(), v]);
             }
-            if param_bool(plan, "flash_attn") == Some(true) {
-                args.push("-fa".to_string());
+            if let Some(b) = param_bool(plan, "flash_attn") {
+                args.extend(["-fa".to_string(), if b { "on" } else { "off" }.to_string()]);
+            } else if let Some(v) = param_str(plan, "flash_attn") {
+                args.extend(["-fa".to_string(), v]);
             }
             if let Some(v) = param_str(plan, "kv_cache_type") {
                 args.extend(["-ctk".to_string(), v.clone(), "-ctv".to_string(), v]);
@@ -301,7 +303,7 @@ mod tests {
         assert!(cmd.args.contains(&"-1".to_string()));
         assert!(cmd.args.contains(&"-c".to_string()));
         assert!(cmd.args.contains(&"32768".to_string()));
-        assert!(cmd.args.contains(&"-fa".to_string()));
+        assert!(cmd.args.windows(2).any(|w| w == ["-fa", "on"]));
     }
 
     #[test]
